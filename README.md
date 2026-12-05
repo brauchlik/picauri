@@ -5,8 +5,8 @@
   In the spirit of Picasa 3 — with no cloud, no face recognition, and no bloated editing tools.</p>
 
   <p>
-    <a href="https://github.com"><strong>⬇ Download picauri.exe</strong></a> ·
-    <a href="https://github.com">All releases</a><br>
+    <a href="https://github.com/brauchlik/picauri/releases/download/v0.3.0/picauri.exe"><strong>⬇ Download picauri.exe</strong></a> ·
+    <a href="https://github.com/brauchlik/picauri/releases">All releases</a><br>
     <sub>Windows 10/11, portable — just run it.</sub>
   </p>
 </div>
