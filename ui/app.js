@@ -540,6 +540,14 @@
       state.didAutoExpandFolders = true;
     }
 
+    function pruneEmptyFolders(node) {
+      for (const [name, child] of Array.from(node.children)) {
+        pruneEmptyFolders(child);
+        if (child.totalCount === 0 && child.children.size === 0) node.children.delete(name);
+      }
+    }
+    pruneEmptyFolders(rootNode);
+
     function renderFolderNode(node, depth) {
       const hasChildren = node.children.size > 0;
       const isExpanded = state.expandedFolders.has(node.fullPath);
@@ -650,6 +658,13 @@
       if (arrow) arrow.textContent = collapsed ? "▸" : "▾";
     });
   }
+  try {
+    if (!localStorage.getItem("picauri.tagsCollapsedDefault")) {
+      state.collapsedSections.add("tags");
+      localStorage.setItem("fotokiste.collapsedSections", JSON.stringify(Array.from(state.collapsedSections)));
+      localStorage.setItem("picauri.tagsCollapsedDefault", "1");
+    }
+  } catch {}
   applySectionCollapseUI();
   function setSectionCollapsed(key, collapsed) {
     if (collapsed) state.collapsedSections.add(key);
@@ -840,6 +855,50 @@
       addItem(`+ ${a.name}`, () => addIdsToAlbum(a.id, targetIds), String(a.count));
     }
     addItem("⊕ New album...", () => openNewAlbumInput(targetIds));
+
+    addSep();
+    const tagRow = document.createElement("button");
+    tagRow.className = "ctx-item";
+    tagRow.innerHTML = `<span># Add tag...</span>${targetIds.length > 1 ? `<span class="count">${targetIds.length}</span>` : ""}`;
+    tagRow.onclick = (e) => {
+      e.stopPropagation();
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "ctx-tag-input";
+      input.placeholder = targetIds.length > 1 ? `Tag for ${targetIds.length} photos` : "Tag";
+      input.setAttribute("list", "tag-suggestions");
+      let done = false;
+      const commit = async () => {
+        const name = input.value.trim();
+        if (done || !name) return;
+        done = true;
+        closeCtxMenu();
+        for (const id of targetIds) {
+          await invoke("add_photo_tag", { photoId: id, tagName: name });
+        }
+        el("status-text").textContent = `Tagged ${targetIds.length} ${targetIds.length === 1 ? "photo" : "photos"} with "${name}"`;
+        await refreshSidebar();
+        await loadPhotos();
+      };
+      input.addEventListener("keydown", (ev) => {
+        ev.stopPropagation();
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          commit();
+        } else if (ev.key === "Escape") {
+          closeCtxMenu();
+        }
+      });
+      input.addEventListener("input", (ev) => {
+        if (!ev.inputType || ev.inputType === "insertReplacementText") {
+          const val = input.value.trim().toLowerCase();
+          if (state.allTags.some((t) => t.name.toLowerCase() === val)) commit();
+        }
+      });
+      tagRow.replaceWith(input);
+      input.focus();
+    };
+    menu.appendChild(tagRow);
 
     if (state.filter.album_id != null) {
       const curAlbId = state.filter.album_id;
@@ -1451,14 +1510,29 @@
     btn.classList.toggle("btn-fav-active", Boolean(p.is_favorite));
   }
 
+  async function openTagGallery(tagName) {
+    closeLightbox();
+    state.filter.search = "";
+    el("search-input").value = "";
+    setSectionCollapsed("tags", false);
+    await selectFilter(
+      `t:${tagName}`,
+      { year: null, month: null, folder_rel: null, favorites_only: false, tag: tagName, album_id: null },
+      `# ${tagName}`
+    );
+  }
+
   function renderLightboxTags(p) {
     const wrap = el("lb-tag-chips");
     wrap.innerHTML = "";
     for (const tagName of p.tags || []) {
       const chip = document.createElement("span");
       chip.className = "tag-chip";
-      const label = document.createElement("span");
+      const label = document.createElement("button");
+      label.className = "tag-chip-link";
+      label.title = `Show all photos tagged "${tagName}"`;
       label.textContent = `#${tagName}`;
+      label.onclick = () => openTagGallery(tagName);
       const del = document.createElement("button");
       del.className = "tag-chip-del";
       del.title = "Remove tag";

@@ -538,7 +538,7 @@ pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
          JOIN photo_tags pt ON pt.tag_id = t.id
          JOIN photos p ON p.id = pt.photo_id AND p.is_hidden = 0
          GROUP BY t.id
-         ORDER BY cnt DESC, t.name ASC",
+         ORDER BY t.name COLLATE NOCASE ASC",
     )?;
     let tags: Vec<TagCount> = t_stmt
         .query_map([], |r| {
@@ -1185,6 +1185,49 @@ mod tests {
         assert_eq!((path.as_str(), folder.as_str(), fav), ("C:/Fotos/New/a.jpg", "New", 1));
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn tags_are_sorted_alphabetically_and_found_by_search() {
+        let dir = std::env::temp_dir().join("picauri_db_tags_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = init_db(&dir.join("test.db")).unwrap();
+        let root_id = add_or_get_root(&conn, "C:/Fotos").unwrap();
+        for name in ["a.jpg", "b.jpg"] {
+            conn.execute(
+                "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month)
+                 VALUES (?1, ?2, 'F', ?3, 1, 1, '2026-01-01 10:00:00', 2026, 1)",
+                params![root_id, format!("C:/Fotos/F/{name}"), name],
+            )
+            .unwrap();
+        }
+        add_photo_tag(&conn, 1, "zebra").unwrap();
+        add_photo_tag(&conn, 1, "Apfel").unwrap();
+        add_photo_tag(&conn, 2, "apfel").unwrap();
+        add_photo_tag(&conn, 2, "Mond").unwrap();
+
+        let names: Vec<String> = get_sidebar_tree(&conn).unwrap().tags.into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["Apfel", "Mond", "zebra"]);
+
+        let found = get_photos(
+            &conn,
+            &PhotoFilter {
+                year: None,
+                month: None,
+                folder_rel: None,
+                search: Some("zebr".into()),
+                favorites_only: None,
+                hidden_only: None,
+                tag: None,
+                album_id: None,
+                sort_asc: None,
+                direct_only: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].filename, "a.jpg");
     }
 
     #[test]

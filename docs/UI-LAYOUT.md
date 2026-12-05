@@ -51,7 +51,7 @@ Overlays:  E Viewer (full image) ─ F Details drawer (ⓘ) ─ G Dialogs ─ H 
 | **Folders** (parent) | root folders | collection cards |
 | **Folder** | sub-folders | sub-folder cards **and/or** photos (see options) |
 | **Search result** | none | photos |
-| *(later)* Tag | none | photos |
+| **Tag** | none | photos |
 
 Rule: a collection is either a **parent** (gallery of cards) or a **leaf** (gallery of photos). Folder and Year are **hybrids** — the view-options decide.
 
@@ -94,5 +94,6 @@ Each collection type declares which options it offers (`CAPS` in `ui/app.js`); D
 ## 8. Open questions
 
 1. *(decided)* Slideshow, favorites-only and the folder/month options live in D; the Photos | Folders toggle is gone.
-6. **Tags** — a 5th collection type in B when it ships, or a filter in D?
-7. Where does **multi-select actions** (add to album, hide, …) live — context menu only, or a selection strip in D?
+2. *(decided)* **Tags** are a collection in B (a–z, collapsed by default). A tag chip in the Viewer opens that tag's gallery; search also matches tags.
+3. *(decided)* **Multi-select actions** live in the context menu only (favorite, album, **add tag**, hide) — no selection strip.
+4. *(decided)* A view option that leaves a collection empty (favorites-only without favorites) resets itself.
