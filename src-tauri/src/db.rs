@@ -403,6 +403,55 @@ pub fn get_existing_for_root(
     Ok(map)
 }
 
+/// Re-points photos that vanished from their path to a newly indexed file with the same
+/// content fingerprint, keeping the old row (favorites, albums, tags). Returns
+/// (relinked old ids, superseded new ids whose rows were removed).
+pub fn relink_moved_photos(
+    conn: &mut Connection,
+    root_id: i64,
+    missing_ids: &[i64],
+    known_ids: &HashSet<i64>,
+) -> Result<(HashSet<i64>, Vec<i64>)> {
+    let mut relinked = HashSet::new();
+    let mut superseded = Vec::new();
+    let tx = conn.transaction()?;
+    for &old_id in missing_ids {
+        let (hash, size): (String, i64) = tx.query_row(
+            "SELECT quick_hash, size FROM photos WHERE id = ?1",
+            [old_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if hash.is_empty() {
+            continue;
+        }
+        let candidates: Vec<(i64, String, String, String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, full_path, folder_rel, filename, mtime FROM photos
+                 WHERE root_id = ?1 AND quick_hash = ?2 AND size = ?3 AND id != ?4",
+            )?;
+            let rows = stmt.query_map(params![root_id, hash, size, old_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
+            rows.collect::<Result<_>>()?
+        };
+        let Some((new_id, path, folder_rel, filename, mtime)) = candidates
+            .into_iter()
+            .find(|(id, ..)| !known_ids.contains(id) && !superseded.contains(id))
+        else {
+            continue;
+        };
+        tx.execute("DELETE FROM photos WHERE id = ?1", [new_id])?;
+        tx.execute(
+            "UPDATE photos SET full_path = ?1, folder_rel = ?2, filename = ?3, mtime = ?4 WHERE id = ?5",
+            params![path, folder_rel, filename, mtime, old_id],
+        )?;
+        relinked.insert(old_id);
+        superseded.push(new_id);
+    }
+    tx.commit()?;
+    Ok((relinked, superseded))
+}
+
 pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
     let total: i64 = conn.query_row(
         "SELECT COUNT(*) FROM photos WHERE is_hidden = 0",
@@ -1098,6 +1147,44 @@ mod tests {
         all.sort();
         assert_eq!(all, ["a.jpg", "b.jpg"]);
         assert_eq!(query(Some(true)), ["a.jpg"]);
+    }
+
+    #[test]
+    fn relink_moved_photos_keeps_old_row_and_drops_new_duplicate() {
+        let dir = std::env::temp_dir().join("picauri_db_relink_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut conn = init_db(&dir.join("test.db")).unwrap();
+        let root_id = add_or_get_root(&conn, "C:/Fotos").unwrap();
+        let insert = |path: &str, folder: &str, name: &str, hash: &str| {
+            conn.execute(
+                "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month, quick_hash)
+                 VALUES (?1, ?2, ?3, ?4, 1, 500, '2026-01-01 10:00:00', 2026, 1, ?5)",
+                params![root_id, path, folder, name, hash],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let old_id = insert("C:/Fotos/Old/a.jpg", "Old", "a.jpg", "h1");
+        let other_id = insert("C:/Fotos/Keep/b.jpg", "Keep", "b.jpg", "h2");
+        let new_id = insert("C:/Fotos/New/a.jpg", "New", "a.jpg", "h1");
+        conn.execute("UPDATE photos SET is_favorite = 1 WHERE id = ?1", [old_id]).unwrap();
+
+        let known: HashSet<i64> = [old_id, other_id].into_iter().collect();
+        let (relinked, superseded) = relink_moved_photos(&mut conn, root_id, &[old_id], &known).unwrap();
+
+        assert!(relinked.contains(&old_id));
+        assert_eq!(superseded, vec![new_id]);
+        let (path, folder, fav): (String, String, i64) = conn
+            .query_row(
+                "SELECT full_path, folder_rel, is_favorite FROM photos WHERE id = ?1",
+                [old_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((path.as_str(), folder.as_str(), fav), ("C:/Fotos/New/a.jpg", "New", 1));
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]

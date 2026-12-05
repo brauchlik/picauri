@@ -20,7 +20,7 @@ struct AppState {
 }
 
 fn pointer_file_path(default_dir: &Path) -> PathBuf {
-    default_dir.with_file_name("ch.gaston.picauri.datadir")
+    default_dir.with_file_name("ch.picauri.datadir")
 }
 
 // The WebView profile already occupies default_dir at this point, so move the data files, not the directory.
@@ -45,9 +45,13 @@ fn resolve_data_dir(default_dir: &Path) -> PathBuf {
         }
     }
     let ptr = pointer_file_path(default_dir);
-    let legacy_ptr = default_dir.with_file_name("ch.gaston.photauri.datadir");
-    if !ptr.exists() && legacy_ptr.exists() {
-        let _ = fs::rename(&legacy_ptr, &ptr);
+    if !ptr.exists() {
+        for legacy in ["ch.gaston.picauri.datadir", "ch.gaston.photauri.datadir"] {
+            let legacy_ptr = default_dir.with_file_name(legacy);
+            if legacy_ptr.exists() && fs::rename(&legacy_ptr, &ptr).is_ok() {
+                break;
+            }
+        }
     }
     if let Ok(raw) = fs::read_to_string(&ptr) {
         let trimmed = raw.trim();
@@ -56,7 +60,7 @@ fn resolve_data_dir(default_dir: &Path) -> PathBuf {
         }
     }
     if !default_dir.join("library.db").exists() {
-        for legacy in ["ch.gaston.photauri", "ch.gaston.fotokiste"] {
+        for legacy in ["ch.gaston.picauri", "ch.gaston.photauri", "ch.gaston.fotokiste"] {
             let legacy_dir = default_dir.with_file_name(legacy);
             if legacy_dir.join("library.db").exists() && move_library_data(&legacy_dir, default_dir) {
                 break;

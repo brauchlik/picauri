@@ -752,11 +752,23 @@ pub fn scan_root_with_progress(
     }
 
     // Remove deleted files from DB only after full tree traversal completed
-    let to_delete: Vec<i64> = existing
+    let mut to_delete: Vec<i64> = existing
         .iter()
         .filter(|(p, _)| !seen_paths.contains(*p))
         .map(|(_, (id, _, _))| *id)
         .collect();
+
+    if !to_delete.is_empty() {
+        let known_ids: HashSet<i64> = existing.values().map(|(id, _, _)| *id).collect();
+        if let Ok((relinked, superseded)) =
+            db::relink_moved_photos(&mut conn, root_id, &to_delete, &known_ids)
+        {
+            to_delete.retain(|id| !relinked.contains(id));
+            for id in superseded {
+                let _ = fs::remove_file(thumbs_dir.join(format!("{}.jpg", id)));
+            }
+        }
+    }
 
     if !to_delete.is_empty() {
         let tx = conn.transaction().map_err(|e| e.to_string())?;

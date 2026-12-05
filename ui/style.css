@@ -1226,6 +1226,16 @@ html, body {
   border-color: rgba(143, 168, 196, 0.35);
 }
 
+#btn-fav-filter.active {
+  color: #f0c36a;
+  border-color: rgba(240, 195, 106, 0.45);
+  background: rgba(240, 195, 106, 0.12);
+}
+
+.empty-view {
+  margin-top: 8vh;
+}
+
 .thumb-slider-wrap {
   display: flex;
   align-items: center;

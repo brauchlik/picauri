@@ -29,6 +29,7 @@
   }
 
   const state = {
+    libraryTotal: null,
     filter: {
       year: null,
       month: null,
@@ -322,6 +323,7 @@
   async function refreshSidebar() {
     const tree = await invoke("get_sidebar_tree");
     el("count-all").textContent = tree.total;
+    state.libraryTotal = tree.total;
     el("count-favs").textContent = tree.favorites ?? 0;
     const hiddenCount = tree.hidden ?? 0;
     el("count-hidden").textContent = hiddenCount;
@@ -1129,6 +1131,18 @@
     return card;
   }
 
+  function renderEmptyView(visible) {
+    const box = el("empty-view");
+    box.classList.toggle("hidden", !visible);
+    if (!visible) return;
+    const favOn = Boolean(state.filter.favorites_only || favOnlyActive());
+    const query = (state.filter.search || "").trim();
+    let title = "No photos here";
+    if (query) title = `No results for "${query}"`;
+    else if (favOn) title = "No favorites in this view";
+    el("empty-view-title").textContent = title;
+  }
+
   let gridRenderSeq = 0;
   function renderGrid({ collectionMode = false, collectionCount = 0 } = {}) {
     const renderId = ++gridRenderSeq;
@@ -1146,11 +1160,14 @@
     const isSearching = Boolean((state.filter.search || "").trim());
 
     if (photos.length === 0) {
-      empty.classList.toggle("hidden", collectionMode && collectionCount > 0);
+      const libraryEmpty = state.libraryTotal === 0;
+      empty.classList.toggle("hidden", !libraryEmpty);
+      renderEmptyView(!libraryEmpty && !(collectionMode && collectionCount > 0));
       updateSelectionUI();
       return;
     }
     empty.classList.add("hidden");
+    renderEmptyView(false);
 
     const groupByDay = viewOpt("groupByDay");
     const dayBuckets = groupByDay ? new Map() : null;
@@ -1240,6 +1257,16 @@
     };
   }
 
+  async function fetchPhotos() {
+    let photos = await invoke("get_photos", { filter: photosQueryFilter() });
+    if (photos.length === 0 && favOnlyActive()) {
+      setViewOpt("favOnly", false);
+      syncViewBar();
+      photos = await invoke("get_photos", { filter: photosQueryFilter() });
+    }
+    return photos;
+  }
+
   let loadReqSeq = 0;
   async function loadPhotos() {
     const reqId = ++loadReqSeq;
@@ -1259,7 +1286,7 @@
       if (sub.kind === "folders" && sub.parentFolder) {
         setGridLoading(true);
         try {
-          const photos = await invoke("get_photos", { filter: photosQueryFilter() });
+          const photos = await fetchPhotos();
           if (reqId !== loadReqSeq) return;
           state.photos = photos;
           renderGrid({ collectionMode: true, collectionCount: colCount });
@@ -1277,7 +1304,7 @@
     el("collection-grid").innerHTML = "";
     setGridLoading(true);
     try {
-      const photos = await invoke("get_photos", { filter: photosQueryFilter() });
+      const photos = await fetchPhotos();
       if (reqId !== loadReqSeq) return;
       state.photos = photos;
       const validIds = new Set(photos.map((p) => p.id));
