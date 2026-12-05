@@ -2072,6 +2072,32 @@
   el("btn-folders").onclick = openFolderManager;
   el("fm-close").onclick = closeFolderManager;
   el("fm-close-x").onclick = closeFolderManager;
+  async function openAbout() {
+    el("about-version").textContent = `v${await invoke("app_version").catch(() => "")}`;
+    el("about-modal").classList.remove("hidden");
+  }
+  function closeAbout() {
+    el("about-modal").classList.add("hidden");
+  }
+  el("fm-about").onclick = () => {
+    closeFolderManager();
+    openAbout();
+  };
+  el("about-close").onclick = closeAbout;
+  el("about-close-x").onclick = closeAbout;
+  el("about-modal").addEventListener("click", (e) => {
+    if (e.target === el("about-modal")) closeAbout();
+  });
+  for (const [id, path] of [
+    ["about-link-home", ""],
+    ["about-link-releases", "/releases"],
+    ["about-link-issues", "/issues"],
+  ]) {
+    el(id).onclick = (e) => {
+      e.preventDefault();
+      invoke("open_project_page", { path }).catch(() => {});
+    };
+  }
   el("fm-add").onclick = () => {
     closeFolderManager();
     openAddModal();
@@ -2440,6 +2466,10 @@
       if (!inInput && e.key === "Escape") {
         if (!el("view-menu").classList.contains("hidden")) {
           closeViewMenu();
+          return;
+        }
+        if (!el("about-modal").classList.contains("hidden")) {
+          closeAbout();
           return;
         }
         if (!el("add-modal").classList.contains("hidden")) {

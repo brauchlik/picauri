@@ -203,8 +203,41 @@
         <div class="fm-actions">
           <button id="fm-add" class="btn btn-primary" title="Add content">+ Add...</button>
           <button id="btn-rescan" class="btn">Rescan all</button>
+          <button id="fm-about" class="btn">About</button>
         </div>
         <button id="fm-close" class="btn">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- About Modal -->
+  <div id="about-modal" class="modal-backdrop hidden">
+    <div class="modal-card about-modal-card">
+      <div class="modal-head">
+        <span>About Picauri</span>
+        <button id="about-close-x" class="lb-editor-close" title="Close">✕</button>
+      </div>
+      <div class="about-body">
+        <img src="icon.png" alt="" class="about-icon" width="64" height="64" />
+        <div class="about-title">Picauri <span id="about-version" class="about-version"></span></div>
+        <p>
+          Picauri is my personal fun project. I built it to keep what I liked about Picasa:
+          a very simple, lightweight photo manager that also runs well on old PCs.
+        </p>
+        <p>
+          No cloud, no face recognition, no heavy editing. Your photo folders are only read.
+          A photo is only changed when you save an edit, and the original is backed up first.
+        </p>
+        <p class="about-links">
+          <a href="#" id="about-link-home">Project page</a> ·
+          <a href="#" id="about-link-releases">Releases</a> ·
+          <a href="#" id="about-link-issues">Report an issue</a>
+        </p>
+        <p class="about-foot">by Kurt Brauchli · MIT License</p>
+      </div>
+      <div class="modal-foot">
+        <span></span>
+        <button id="about-close" class="btn">Close</button>
       </div>
     </div>
   </div>

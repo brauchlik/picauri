@@ -1,6 +1,6 @@
 [package]
 name = "picauri"
-version = "0.3.2"
+version = "0.3.3"
 description = "Schlichter lokaler Foto-Browser"
 authors = ["Kurt Brauchli"]
 edition = "2021"

@@ -537,6 +537,25 @@ async fn revert_photo_edits(state: State<'_, AppState>, photo_id: i64) -> Result
 }
 
 #[tauri::command]
+fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+fn open_project_page(path: Option<String>) -> Result<(), String> {
+    let suffix = path.unwrap_or_default();
+    if suffix.contains(|c: char| !(c.is_ascii_alphanumeric() || "/-._".contains(c))) {
+        return Err("Invalid link".into());
+    }
+    let url = format!("https://github.com/brauchlik/picauri{suffix}");
+    std::process::Command::new("explorer.exe")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_data_dir(state: State<AppState>) -> String {
     state.data_dir.to_string_lossy().to_string()
 }
@@ -1043,6 +1062,8 @@ pub fn run() {
             save_photo_edits,
             revert_photo_edits,
             get_data_dir,
+            app_version,
+            open_project_page,
             pick_data_dir,
             reset_data_dir,
             create_album,
