@@ -1,31 +1,51 @@
-<img src="src-tauri/icons/128x128@2x.png" width="96" height="96" alt="Picauri">
+<div align="center">
+  <img src="src-tauri/icons/128x128@2x.png" alt="Picauri Logo" width="96" />
+  <h1>Picauri</h1>
+  <p><strong>A simple, fast local photo browser built with Rust + Tauri.</strong><br>
+  In the spirit of Picasa 3 — with no cloud, no face recognition, and no bloated editing tools.</p>
 
-# Picauri
+  <p>
+    <a href="https://github.com"><strong>⬇ Download picauri.exe</strong></a> ·
+    <a href="https://github.com">All releases</a><br>
+    <sub>Windows 10/11, portable — just run it.</sub>
+  </p>
+</div>
 
-A simple, fast local photo browser built with Rust + Tauri — in the spirit of Picasa 3, with no cloud, no face recognition and no bloated editing tools.
-
-**[⬇ Download picauri.exe](https://github.com/brauchlik/picauri/releases/latest/download/picauri.exe)** · [All releases](https://github.com/brauchlik/picauri/releases) · Windows 10/11, portable — just run it.
+<!-- Screenshot-Platzhalter: ![Picauri Screenshot](assets/screenshot-main.png) -->
 
 ## Features
 
-- **Folders are the source of truth:** photo folders are only read, never modified, and indexed into a SQLite database (`library.db` + thumbnail cache).
-- **Collections on the left:** Favorites, Albums, Timeline (year/month) and Folders with expandable sub-folders.
-- **Gallery in the middle:** photos or cards (albums, folders, months), depending on the collection.
-- **View bar at the bottom:** options per collection type — favorites only, group by day, sub-folders as cards, include images of sub-folders, slideshow, sort order, thumbnail size.
-- **`[+]` Add content:** add a folder to the library (scan always / once), import photos into the main library (duplicates are skipped), or import a Picasa 3 database (folders, albums, stars, captions, tags).
-- **Lightbox & slideshow:** `←` `→` `Space` `Esc`, photo properties and simple white-balance correction (the untouched original is backed up to `.picasaoriginals` before saving).
+* **Folders & Collections:** Lokaler Read-Only-Zugriff auf Bildordner, SQLite-Indexierung (`library.db`) samt Favoriten, Alben, Timeline und Unterordnern.
+* **Gallery & View bar:** Flexible Ansichten sowie anpassbare Optionen (Filter, Diashow, Sortierung, Miniaturgrößen).
+* **`[+]` Add content:** Ordner scannen, Fotos importieren (Duplikate werden übersprungen) oder eine **Picasa-3-Datenbank importieren**.
+* **Lightbox & Edit:** Tastaturnavigation (`←` `→` `Space` `Esc`) und einfache Weißabgleich-Korrektur (Original wird als `.picaaoriginals` gesichert).
 
-UI structure: [docs/UI-LAYOUT.md](docs/UI-LAYOUT.md).
+> **Architecture note:** Siehe [`docs/UI-LAYOUT.md`](docs/UI-LAYOUT.md) für Details.
 
-## Run & build
+## Installation (Windows)
 
-```powershell
-cd src-tauri
+1. Lade die `picauri.exe` von den [Releases](https://github.com) herunter.
+2. Starte die Datei direkt (keine klassische Installation nötig).
+
+*(Hinweis bei SmartScreen-Warnung: Auf „Weitere Informationen“ und dann „Trotzdem ausführen“ klicken).*
+
+## Data & Storage
+
+Lokale Datenbank & Thumbnail-Cache liegen standardmäßig unter:
+```text
+%LOCALAPPDATA%\gaston.picauri
+```
+
+## Build from Source
+
+Vorausgesetzt werden [Rust](https://rust-lang.org) und die [Tauri-Prerequisites](https://tauri.app):
+
+```bash
+git clone https://github.com
+cd picauri/src-tauri
 cargo run --release --offline
 ```
 
-Download: [picauri.exe](https://github.com/brauchlik/picauri/releases/latest/download/picauri.exe) or browse all [releases](https://github.com/brauchlik/picauri/releases).
+## License
 
-## Data
-
-The index and thumbnails live in `%LOCALAPPDATA%\ch.gaston.picauri` (or the folder chosen in Settings). Data from Photauri is migrated automatically on first start.
+MIT License.
