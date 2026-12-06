@@ -10,6 +10,7 @@ pub struct RootFolder {
     pub scan_mode: String,
     pub scan_incomplete: bool,
     pub photo_count: i64,
+    pub is_remote: bool,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -31,6 +32,7 @@ pub struct FolderCount {
     pub folder_rel: String,
     pub count: i64,
     pub cover_photo_id: Option<i64>,
+    pub root_ids: Vec<i64>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -72,6 +74,7 @@ pub struct SidebarTree {
 #[derive(Debug, Serialize, Clone)]
 pub struct PhotoItem {
     pub id: i64,
+    pub root_id: i64,
     pub filename: String,
     pub folder_rel: String,
     pub taken_at: String,
@@ -141,7 +144,8 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
              path TEXT NOT NULL UNIQUE,
              added_at INTEGER NOT NULL,
              scan_mode TEXT NOT NULL DEFAULT 'always',
-             scan_incomplete INTEGER NOT NULL DEFAULT 0
+             scan_incomplete INTEGER NOT NULL DEFAULT 0,
+             is_remote INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS settings (
              key TEXT PRIMARY KEY,
@@ -200,6 +204,16 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
              FOREIGN KEY(album_id) REFERENCES albums(id) ON DELETE CASCADE,
              FOREIGN KEY(photo_id) REFERENCES photos(id) ON DELETE CASCADE
          );
+         CREATE TABLE IF NOT EXISTS folder_state (
+             root_id INTEGER NOT NULL,
+             path TEXT NOT NULL,
+             mtime INTEGER NOT NULL,
+             PRIMARY KEY (root_id, path),
+             FOREIGN KEY(root_id) REFERENCES roots(id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS hidden_folders (
+             folder_rel TEXT PRIMARY KEY
+         );
          CREATE INDEX IF NOT EXISTS idx_photos_year_month ON photos(year, month);
          CREATE INDEX IF NOT EXISTS idx_photos_folder ON photos(folder_rel);
          CREATE INDEX IF NOT EXISTS idx_photos_taken_at ON photos(taken_at DESC);
@@ -212,6 +226,7 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
         &[
             ("scan_mode", "ALTER TABLE roots ADD COLUMN scan_mode TEXT NOT NULL DEFAULT 'always'"),
             ("scan_incomplete", "ALTER TABLE roots ADD COLUMN scan_incomplete INTEGER NOT NULL DEFAULT 0"),
+            ("is_remote", "ALTER TABLE roots ADD COLUMN is_remote INTEGER NOT NULL DEFAULT 0"),
         ],
     )?;
     ensure_table_columns(
@@ -269,7 +284,7 @@ pub fn add_or_get_root(conn: &Connection, path: &str) -> Result<i64> {
 
 pub fn get_roots(conn: &Connection) -> Result<Vec<RootFolder>> {
     let mut stmt = conn.prepare(
-        "SELECT r.id, r.path, r.scan_mode, r.scan_incomplete, COUNT(p.id)
+        "SELECT r.id, r.path, r.scan_mode, r.scan_incomplete, COUNT(p.id), r.is_remote
          FROM roots r
          LEFT JOIN photos p ON p.root_id = r.id
          GROUP BY r.id
@@ -282,6 +297,7 @@ pub fn get_roots(conn: &Connection) -> Result<Vec<RootFolder>> {
             scan_mode: row.get(2)?,
             scan_incomplete: row.get::<_, i64>(3)? != 0,
             photo_count: row.get(4)?,
+            is_remote: row.get::<_, i64>(5)? != 0,
         })
     })?;
     rows.collect()
@@ -292,6 +308,20 @@ pub fn get_roots_for_auto_scan(conn: &Connection) -> Result<Vec<RootFolder>> {
         .into_iter()
         .filter(|r| r.scan_mode == "always" || (r.scan_mode == "once" && r.scan_incomplete))
         .collect())
+}
+
+pub fn set_root_remote(conn: &Connection, root_id: i64, remote: bool) -> Result<()> {
+    conn.execute(
+        "UPDATE roots SET is_remote = ?1 WHERE id = ?2",
+        params![remote as i64, root_id],
+    )?;
+    Ok(())
+}
+
+pub fn is_root_remote(conn: &Connection, root_id: i64) -> bool {
+    conn.query_row("SELECT is_remote FROM roots WHERE id = ?1", params![root_id], |r| r.get::<_, i64>(0))
+        .map(|v| v != 0)
+        .unwrap_or(false)
 }
 
 pub fn set_root_scan_mode(conn: &Connection, root_id: i64, scan_mode: &str) -> Result<()> {
@@ -314,6 +344,24 @@ pub fn set_root_incomplete(conn: &Connection, root_id: i64, incomplete: bool) ->
     Ok(())
 }
 
+pub fn get_folder_mtimes(conn: &Connection, root_id: i64) -> Result<HashMap<String, i64>> {
+    let mut stmt = conn.prepare("SELECT path, mtime FROM folder_state WHERE root_id = ?1")?;
+    let rows = stmt.query_map(params![root_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    rows.collect()
+}
+
+pub fn save_folder_mtimes(conn: &mut Connection, root_id: i64, mtimes: &HashMap<String, i64>) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM folder_state WHERE root_id = ?1", params![root_id])?;
+    {
+        let mut insert = tx.prepare("INSERT INTO folder_state (root_id, path, mtime) VALUES (?1, ?2, ?3)")?;
+        for (path, mtime) in mtimes {
+            insert.execute(params![root_id, path, mtime])?;
+        }
+    }
+    tx.commit()
+}
+
 pub fn remove_root(conn: &Connection, root_id: i64, thumbs_dir: &Path) -> Result<()> {
     let mut stmt = conn.prepare("SELECT id FROM photos WHERE root_id = ?1")?;
     let ids: Vec<i64> = stmt
@@ -322,6 +370,7 @@ pub fn remove_root(conn: &Connection, root_id: i64, thumbs_dir: &Path) -> Result
     for id in ids {
         let _ = std::fs::remove_file(thumbs_dir.join(format!("{id}.jpg")));
     }
+    conn.execute("DELETE FROM folder_state WHERE root_id = ?1", params![root_id])?;
     conn.execute("DELETE FROM roots WHERE id = ?1", params![root_id])?;
     if get_setting(conn, "main_root_id")?.as_deref() == Some(&root_id.to_string()) {
         conn.execute("DELETE FROM settings WHERE key = 'main_root_id'", [])?;
@@ -472,7 +521,7 @@ pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
 
     // Single newest-first scan collects totals, year/month covers, and folder covers together
     let mut scan_stmt = conn.prepare(
-        "SELECT id, year, month, folder_rel FROM photos WHERE is_hidden = 0 ORDER BY taken_at DESC, filename ASC",
+        "SELECT id, year, month, folder_rel, root_id FROM photos WHERE is_hidden = 0 ORDER BY taken_at DESC, filename ASC",
     )?;
     let scan_rows = scan_stmt.query_map([], |r| {
         Ok((
@@ -480,21 +529,25 @@ pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
             r.get::<_, i32>(1)?,
             r.get::<_, i32>(2)?,
             r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
         ))
     })?;
 
     let mut ym_map: BTreeMap<i32, BTreeMap<i32, (i64, Option<i64>)>> = BTreeMap::new();
-    let mut folder_map: BTreeMap<String, (i64, Option<i64>)> = BTreeMap::new();
+    let mut folder_map: BTreeMap<String, (i64, Option<i64>, Vec<i64>)> = BTreeMap::new();
 
     for row in scan_rows {
-        let (id, y, m, f_rel) = row?;
+        let (id, y, m, f_rel, root_id) = row?;
         let ym_entry = ym_map.entry(y).or_default().entry(m).or_insert((0, None));
         ym_entry.0 += 1;
         if ym_entry.1.is_none() {
             ym_entry.1 = Some(id);
         }
-        let f_entry = folder_map.entry(f_rel).or_insert((0, None));
+        let f_entry = folder_map.entry(f_rel).or_insert((0, None, Vec::new()));
         f_entry.0 += 1;
+        if !f_entry.2.contains(&root_id) {
+            f_entry.2.push(root_id);
+        }
         if f_entry.1.is_none() {
             f_entry.1 = Some(id);
         }
@@ -525,10 +578,11 @@ pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
     let folders: Vec<FolderCount> = folder_map
         .into_iter()
         .rev()
-        .map(|(folder_rel, (count, cover_photo_id))| FolderCount {
+        .map(|(folder_rel, (count, cover_photo_id, root_ids))| FolderCount {
             folder_rel,
             count,
             cover_photo_id,
+            root_ids,
         })
         .collect();
 
@@ -618,7 +672,7 @@ pub fn get_photos(conn: &Connection, filter: &PhotoFilter) -> Result<Vec<PhotoIt
     let mut sql = String::from(
         "SELECT id, filename, folder_rel, taken_at, year, month, size,
                 is_favorite, is_hidden, has_original, caption, lat, lon, width, height,
-                wb_r, wb_g, wb_b
+                wb_r, wb_g, wb_b, root_id
          FROM photos WHERE 1=1",
     );
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -711,6 +765,7 @@ pub fn get_photos(conn: &Connection, filter: &PhotoFilter) -> Result<Vec<PhotoIt
         let id: i64 = r.get(0)?;
         Ok(PhotoItem {
             id,
+            root_id: r.get(18)?,
             filename: r.get(1)?,
             folder_rel: r.get(2)?,
             taken_at: r.get(3)?,
@@ -764,6 +819,65 @@ pub fn set_photos_hidden(conn: &Connection, photo_ids: &[i64], hidden: bool) -> 
         updated += stmt.execute(params![val, id])?;
     }
     Ok(updated)
+}
+
+fn folder_matches(folder_rel: &str, rule: &str) -> bool {
+    folder_rel == rule || folder_rel.strip_prefix(rule).is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub fn get_hidden_folders(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT folder_rel FROM hidden_folders")?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    rows.collect()
+}
+
+pub fn in_hidden_folder(rules: &[String], folder_rel: &str) -> bool {
+    rules.iter().any(|rule| folder_matches(folder_rel, rule))
+}
+
+#[derive(Debug, Serialize)]
+pub struct HiddenFolder {
+    pub folder_rel: String,
+    pub photo_count: i64,
+}
+
+pub fn list_hidden_folders(conn: &Connection) -> Result<Vec<HiddenFolder>> {
+    let mut rules = get_hidden_folders(conn)?;
+    rules.sort_by_key(|r| r.to_lowercase());
+    let mut count = conn.prepare(
+        "SELECT COUNT(*) FROM photos WHERE folder_rel = ?1 OR substr(folder_rel, 1, length(?1) + 1) = ?1 || '/'",
+    )?;
+    rules
+        .into_iter()
+        .map(|folder_rel| {
+            let photo_count = count.query_row(params![folder_rel], |r| r.get(0))?;
+            Ok(HiddenFolder { folder_rel, photo_count })
+        })
+        .collect()
+}
+
+/// Hides or unhides a folder with all its subfolders. The rule is remembered so photos that show up
+/// there later are indexed as hidden too.
+pub fn set_folder_hidden(conn: &mut Connection, folder_rel: &str, hidden: bool) -> Result<usize> {
+    let tx = conn.transaction()?;
+    if hidden {
+        tx.execute("INSERT OR IGNORE INTO hidden_folders (folder_rel) VALUES (?1)", params![folder_rel])?;
+    } else {
+        tx.execute(
+            "DELETE FROM hidden_folders WHERE folder_rel = ?1 OR substr(folder_rel, 1, length(?1) + 1) = ?1 || '/'",
+            params![folder_rel],
+        )?;
+        // Scans skip hidden folders, so whatever changed there meanwhile is picked up by the next scan.
+        tx.execute("UPDATE roots SET scan_incomplete = 1 WHERE scan_mode != 'never'", [])?;
+    }
+    let val = if hidden { 1 } else { 0 };
+    let changed = tx.execute(
+        "UPDATE photos SET is_hidden = ?2
+         WHERE is_hidden != ?2 AND (folder_rel = ?1 OR substr(folder_rel, 1, length(?1) + 1) = ?1 || '/')",
+        params![folder_rel, val],
+    )?;
+    tx.commit()?;
+    Ok(changed)
 }
 
 pub fn set_photo_caption(conn: &Connection, photo_id: i64, caption: &str) -> Result<()> {
@@ -1261,6 +1375,37 @@ mod tests {
         let s = get_app_settings(&migrated).unwrap();
         assert_eq!(s.import_pattern, "{yyyy}/{yyyy}-{MM}");
         drop(migrated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hiding_a_folder_covers_subfolders_and_remembers_the_rule_for_new_photos() {
+        let dir = std::env::temp_dir().join("picauri_hide_folder_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut conn = init_db(&dir.join("test.db")).unwrap();
+        let root_id = add_or_get_root(&conn, r"C:\Fotos").unwrap();
+        for (i, folder) in ["Fotos/Shots", "Fotos/Shots/2026", "Fotos/Shots2", "Fotos/Keep"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month)
+                 VALUES (?1, ?2, ?3, 'x.jpg', 1, 1, '2026-01-01 00:00:00', 2026, 1)",
+                params![root_id, format!("p{i}"), folder],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(set_folder_hidden(&mut conn, "Fotos/Shots", true).unwrap(), 2);
+        assert_eq!(get_sidebar_tree(&conn).unwrap().hidden, 2);
+        let rules = get_hidden_folders(&conn).unwrap();
+        assert!(in_hidden_folder(&rules, "Fotos/Shots/2027"));
+        assert!(!in_hidden_folder(&rules, "Fotos/Shots2"));
+        let listed = list_hidden_folders(&conn).unwrap();
+        assert_eq!((listed[0].folder_rel.as_str(), listed[0].photo_count), ("Fotos/Shots", 2));
+
+        assert_eq!(set_folder_hidden(&mut conn, "Fotos/Shots", false).unwrap(), 2);
+        assert_eq!(get_sidebar_tree(&conn).unwrap().hidden, 0);
+        assert!(get_hidden_folders(&conn).unwrap().is_empty());
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

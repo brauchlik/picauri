@@ -1,6 +1,8 @@
 mod db;
 mod indexer;
 mod picasa;
+mod storage;
+mod window_state;
 
 use db::{PhotoFilter, PhotoItem, SidebarTree};
 use std::fs;
@@ -70,14 +72,30 @@ fn resolve_data_dir(default_dir: &Path) -> PathBuf {
     default_dir.to_path_buf()
 }
 
-fn spawn_scan(app: AppHandle, db_path: PathBuf, thumbs_dir: PathBuf, scanning: Arc<AtomicBool>, root_id: i64, root_path: String) {
+fn register_root(conn: &rusqlite::Connection, path: &str, scan_mode: Option<&str>) -> rusqlite::Result<i64> {
+    let existed = db::get_roots(conn)?.iter().any(|r| r.path == path);
+    let root_id = db::add_or_get_root(conn, path)?;
+    let explicit = scan_mode.filter(|m| matches!(*m, "always" | "once" | "never"));
+    if !existed {
+        let remote = storage::detect_remote(path);
+        let _ = db::set_root_remote(conn, root_id, remote);
+        let default_mode = if remote { "once" } else { "always" };
+        let _ = db::set_root_scan_mode(conn, root_id, explicit.unwrap_or(default_mode));
+    } else if let Some(mode) = explicit {
+        let _ = db::set_root_scan_mode(conn, root_id, mode);
+    }
+    Ok(root_id)
+}
+
+fn spawn_scan(app: AppHandle, db_path: PathBuf, thumbs_dir: PathBuf, scanning: Arc<AtomicBool>, root_id: i64, root_path: String) -> bool {
     if scanning.swap(true, Ordering::SeqCst) {
-        return;
+        return false;
     }
     std::thread::spawn(move || {
         let _ = indexer::scan_root(&app, &db_path, &thumbs_dir, root_id, &root_path);
         scanning.store(false, Ordering::SeqCst);
     });
+    true
 }
 
 #[tauri::command]
@@ -98,10 +116,8 @@ fn pick_and_scan_folder(app: AppHandle, state: State<AppState>, scan_mode: Optio
         };
         let path_str = file_path.to_string();
         if let Ok(conn) = db::init_db(&db_path) {
-            if let Ok(root_id) = db::add_or_get_root(&conn, &path_str) {
-                if let Some(mode) = scan_mode.as_deref() {
-                    let _ = db::set_root_scan_mode(&conn, root_id, mode);
-                }
+            if let Ok(root_id) = register_root(&conn, &path_str, scan_mode.as_deref()) {
+                let _ = app_for_cb.emit("roots-changed", ());
                 if let Ok(settings) = db::get_app_settings(&conn) {
                     if settings.main_root_id.is_none() {
                         let _ = db::set_setting(&conn, "main_root_id", &root_id.to_string());
@@ -121,9 +137,9 @@ fn spawn_auto_roots_scan(
     thumbs_dir: PathBuf,
     scanning: Arc<AtomicBool>,
     emit_when_empty: bool,
-) {
+) -> bool {
     if scanning.swap(true, Ordering::SeqCst) {
-        return;
+        return false;
     }
     std::thread::spawn(move || {
         if let Ok(conn) = db::init_db(&db_path) {
@@ -136,6 +152,7 @@ fn spawn_auto_roots_scan(
                             current: 0,
                             total: 0,
                             message: "No folders set to Always scan".into(),
+                            ..Default::default()
                         },
                     );
                 } else {
@@ -147,18 +164,18 @@ fn spawn_auto_roots_scan(
         }
         scanning.store(false, Ordering::SeqCst);
     });
+    true
 }
 
 #[tauri::command]
-fn rescan_all(app: AppHandle, state: State<AppState>) -> Result<(), String> {
-    spawn_auto_roots_scan(
+fn rescan_all(app: AppHandle, state: State<AppState>) -> Result<bool, String> {
+    Ok(spawn_auto_roots_scan(
         app,
         state.db_path.clone(),
         state.thumbs_dir.clone(),
         state.scanning.clone(),
         true,
-    );
-    Ok(())
+    ))
 }
 
 #[tauri::command]
@@ -180,26 +197,72 @@ fn set_root_scan_mode(state: State<AppState>, root_id: i64, scan_mode: String) -
 }
 
 #[tauri::command]
+fn set_root_remote(state: State<AppState>, root_id: i64, remote: bool) -> Result<(), String> {
+    let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
+    db::set_root_remote(&conn, root_id, remote).map_err(|e| e.to_string())?;
+    let roots = db::get_roots(&conn).map_err(|e| e.to_string())?;
+    if let Some(root) = roots.iter().find(|r| r.id == root_id) {
+        let preset = match (remote, root.scan_mode.as_str()) {
+            (true, "always") => Some("once"),
+            (false, "once") => Some("always"),
+            _ => None,
+        };
+        if let Some(mode) = preset {
+            db::set_root_scan_mode(&conn, root_id, mode).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct RootStatus {
+    root_id: i64,
+    online: bool,
+}
+
+#[tauri::command]
+async fn check_roots(state: State<'_, AppState>) -> Result<Vec<RootStatus>, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::init_db(&db_path).map_err(|e| e.to_string())?;
+        let roots = db::get_roots(&conn).map_err(|e| e.to_string())?;
+        let probes: Vec<_> = roots
+            .into_iter()
+            .filter(|r| r.is_remote)
+            .map(|r| {
+                std::thread::spawn(move || RootStatus {
+                    root_id: r.id,
+                    online: storage::probe_online(&r.path),
+                })
+            })
+            .collect();
+        Ok(probes.into_iter().filter_map(|p| p.join().ok()).collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn remove_root(state: State<AppState>, root_id: i64) -> Result<(), String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::remove_root(&conn, root_id, &state.thumbs_dir).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn scan_single_root(app: AppHandle, state: State<AppState>, root_id: i64) -> Result<(), String> {
+fn scan_single_root(app: AppHandle, state: State<AppState>, root_id: i64) -> Result<bool, String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     let roots = db::get_roots(&conn).map_err(|e| e.to_string())?;
-    if let Some(r) = roots.into_iter().find(|r| r.id == root_id) {
-        spawn_scan(
-            app,
-            state.db_path.clone(),
-            state.thumbs_dir.clone(),
-            state.scanning.clone(),
-            r.id,
-            r.path,
-        );
-    }
-    Ok(())
+    let Some(r) = roots.into_iter().find(|r| r.id == root_id) else {
+        return Ok(false);
+    };
+    Ok(spawn_scan(
+        app,
+        state.db_path.clone(),
+        state.thumbs_dir.clone(),
+        state.scanning.clone(),
+        r.id,
+        r.path,
+    ))
 }
 
 #[tauri::command]
@@ -264,6 +327,7 @@ fn import_from_folder(app: AppHandle, state: State<AppState>) -> Result<(), Stri
                     current: 0,
                     total: 0,
                     message: "Another scan or import is already in progress.".into(),
+                    ..Default::default()
                 },
             );
             return;
@@ -294,6 +358,7 @@ fn import_from_folder(app: AppHandle, state: State<AppState>) -> Result<(), Stri
                                 skipped,
                                 if skipped == 1 { "" } else { "s" }
                             ),
+                            ..Default::default()
                         },
                     );
                 }
@@ -305,6 +370,7 @@ fn import_from_folder(app: AppHandle, state: State<AppState>) -> Result<(), Stri
                             current: 0,
                             total: 0,
                             message: format!("Import error: {}", err),
+                            ..Default::default()
                         },
                     );
                 }
@@ -378,6 +444,22 @@ fn set_photo_caption(state: State<AppState>, photo_id: i64, caption: String) -> 
 fn set_photos_hidden(state: State<AppState>, photo_ids: Vec<i64>, hidden: bool) -> Result<usize, String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::set_photos_hidden(&conn, &photo_ids, hidden).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_folder_hidden(app: AppHandle, state: State<AppState>, folder_rel: String, hidden: bool) -> Result<usize, String> {
+    let mut conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
+    let changed = db::set_folder_hidden(&mut conn, &folder_rel, hidden).map_err(|e| e.to_string())?;
+    if !hidden {
+        spawn_auto_roots_scan(app, state.db_path.clone(), state.thumbs_dir.clone(), state.scanning.clone(), false);
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+fn list_hidden_folders(state: State<AppState>) -> Result<Vec<db::HiddenFolder>, String> {
+    let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
+    db::list_hidden_folders(&conn).map_err(|e| e.to_string())
 }
 
 fn restore_original_sync(
@@ -758,8 +840,8 @@ fn picasa_run_import(
                 let settings = db::get_app_settings(&conn).map_err(|e| e.to_string())?;
                 let mut main_missing = settings.main_root_id.is_none();
                 for folder in &folders {
-                    let root_id = db::add_or_get_root(&conn, folder).map_err(|e| e.to_string())?;
-                    let _ = db::set_root_scan_mode(&conn, root_id, &scan_mode);
+                    let root_id = register_root(&conn, folder, Some(&scan_mode)).map_err(|e| e.to_string())?;
+                    let _ = app.emit("roots-changed", ());
                     if main_missing {
                         let _ = db::set_setting(&conn, "main_root_id", &root_id.to_string());
                         main_missing = false;
@@ -992,6 +1074,7 @@ pub fn run() {
                 scanning: Arc::new(AtomicBool::new(false)),
             });
             if let Some(win) = app.get_webview_window("main") {
+                window_state::restore(&win, &default_dir.join("window-state.json"));
                 if let Ok(img) = image::load_from_memory(include_bytes!("../icons/128x128.png")) {
                     let rgba = img.to_rgba8();
                     let (w, h) = rgba.dimensions();
@@ -999,6 +1082,14 @@ pub fn run() {
                 }
             }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                let app = window.app_handle();
+                if let (Some(win), Ok(dir)) = (app.get_webview_window(window.label()), app.path().app_local_data_dir()) {
+                    window_state::save(&win, &dir.join("window-state.json"));
+                }
+            }
         })
         .register_uri_scheme_protocol("photo", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
@@ -1046,6 +1137,8 @@ pub fn run() {
             rescan_all,
             auto_scan_on_start,
             set_root_scan_mode,
+            set_root_remote,
+            check_roots,
             remove_root,
             scan_single_root,
             set_main_root,
@@ -1055,6 +1148,8 @@ pub fn run() {
             get_photos,
             toggle_favorite,
             set_photos_hidden,
+            set_folder_hidden,
+            list_hidden_folders,
             set_photo_caption,
             add_photo_tag,
             remove_photo_tag,

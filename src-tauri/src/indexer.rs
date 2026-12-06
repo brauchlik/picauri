@@ -1,23 +1,29 @@
 use crate::db;
+use crate::storage;
 use chrono::{DateTime, Datelike, Local};
 use exif::{In, Tag};
 use image::imageops::FilterType;
 use image::GenericImageView;
 use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Clone, Default)]
 pub struct ScanProgress {
     pub phase: String,
     pub current: usize,
     pub total: usize,
     pub message: String,
+    /// True while `total` can still grow because folders are being listed.
+    pub open_ended: bool,
 }
 
 struct DiscoveredFile {
@@ -439,21 +445,37 @@ fn compute_folder_rel(dir: &Path, root: &Path, root_name: &str) -> String {
     }
 }
 
+/// A busy share sometimes refuses a file for a moment. Retrying beats indexing a photo without thumbnail.
+fn wait_until_readable(path: &Path) -> bool {
+    for attempt in 0..4u64 {
+        if File::open(path).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(300 * (attempt + 1)));
+    }
+    false
+}
+
+/// Returns how many files stayed unreadable; they are not indexed so the next scan picks them up again.
 fn index_chunk_to_db(
     conn: &mut rusqlite::Connection,
     thumbs_dir: &Path,
     root_id: i64,
     chunk: &[DiscoveredFile],
-) -> Result<(), String> {
+) -> Result<usize, String> {
     if chunk.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
 
     let _ = fs::create_dir_all(thumbs_dir);
+    let hidden_rules = db::get_hidden_folders(conn).unwrap_or_default();
     let processed: Vec<ProcessedFile> = chunk
         .par_iter()
-        .map(|f| {
+        .filter_map(|f| {
             let p = PathBuf::from(&f.full_path);
+            if !wait_until_readable(&p) {
+                return None;
+            }
             let info = read_exif_info(&p);
             let (taken_at, year, month) = if let Some((dt, y, m)) = info.date {
                 (dt, y, m)
@@ -478,7 +500,7 @@ fn index_chunk_to_db(
             let quick_hash = compute_quick_hash(&p, f.size.max(0) as u64);
             let thumb_bytes = build_thumbnail_bytes(&p, info.orientation, info.embedded_thumb);
 
-            ProcessedFile {
+            Some(ProcessedFile {
                 full_path: f.full_path.clone(),
                 folder_rel: f.folder_rel.clone(),
                 filename: f.filename.clone(),
@@ -494,16 +516,17 @@ fn index_chunk_to_db(
                 height,
                 quick_hash,
                 thumb_bytes,
-            }
+            })
         })
         .collect();
+    let unreadable = chunk.len() - processed.len();
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     {
         let mut insert_stmt = tx
             .prepare_cached(
-                "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month, caption, lat, lon, width, height, quick_hash)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month, caption, lat, lon, width, height, quick_hash, is_hidden)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(full_path) DO UPDATE SET
                     folder_rel = excluded.folder_rel,
                     filename = excluded.filename,
@@ -540,7 +563,8 @@ fn index_chunk_to_db(
                         item.lon,
                         item.width,
                         item.height,
-                        item.quick_hash
+                        item.quick_hash,
+                        db::in_hidden_folder(&hidden_rules, &item.folder_rel)
                     ],
                     |r| r.get(0),
                 )
@@ -553,38 +577,339 @@ fn index_chunk_to_db(
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(unreadable)
 }
 
-fn process_and_commit_chunk(
-    conn: &mut rusqlite::Connection,
-    thumbs_dir: &Path,
-    root_id: i64,
-    chunk: &[DiscoveredFile],
-    processed_count: &mut usize,
-    total_to_process: usize,
-    on_progress: &(dyn Fn(ScanProgress) + Sync + Send),
-) -> Result<(), String> {
-    if chunk.is_empty() {
-        return Ok(());
+#[derive(Default)]
+struct WalkStats {
+    dirs: AtomicUsize,
+    found: AtomicUsize,
+    needing: AtomicUsize,
+    listing_done: AtomicBool,
+    folder: Mutex<String>,
+}
+
+impl WalkStats {
+    fn progress(&self, phase: &str, indexed: usize) -> ScanProgress {
+        let needing = self.needing.load(Ordering::Relaxed);
+        let message = if self.listing_done.load(Ordering::Relaxed) {
+            "Reading metadata and creating thumbnails".to_string()
+        } else {
+            let folder = self.folder.lock().map(|f| f.clone()).unwrap_or_default();
+            format!(
+                "Scanning folders: {} done, {} photos found · {}",
+                self.dirs.load(Ordering::Relaxed),
+                self.found.load(Ordering::Relaxed),
+                folder
+            )
+        };
+        ScanProgress {
+            phase: phase.into(),
+            current: indexed,
+            total: needing,
+            message,
+            open_ended: !self.listing_done.load(Ordering::Relaxed),
+        }
     }
+}
 
-    index_chunk_to_db(conn, thumbs_dir, root_id, chunk)?;
+struct WalkOutcome {
+    seen_paths: HashSet<String>,
+    failed_dirs: Vec<PathBuf>,
+    discovered_count: usize,
+    dir_mtimes: HashMap<String, i64>,
+}
 
-    let last_folder = chunk
-        .last()
-        .map(|f| f.folder_rel.as_str())
-        .unwrap_or_default();
+type DirEntryItem = (PathBuf, i64);
 
-    *processed_count += chunk.len();
-    on_progress(ScanProgress {
-        phase: "batch".into(),
-        current: *processed_count,
-        total: total_to_process,
-        message: format!("{} photos indexed — {}", *processed_count, last_folder),
+fn dir_mtime_secs(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Splits subfolders into (changed or unknown, unchanged since the last scan), each newest name first.
+/// A folder whose mtime moved had files added, removed or renamed, so it is the likeliest to hold new photos.
+fn split_subdirs(
+    mut subdirs: Vec<DirEntryItem>,
+    known: &HashMap<String, i64>,
+) -> (Vec<DirEntryItem>, Vec<DirEntryItem>) {
+    subdirs.sort_by(|a, b| b.0.cmp(&a.0));
+    subdirs
+        .into_iter()
+        .partition(|(path, mtime)| known.get(path.to_string_lossy().as_ref()) != Some(mtime))
+}
+
+struct WalkQueue {
+    hot: VecDeque<DirEntryItem>,
+    cold: VecDeque<DirEntryItem>,
+    in_flight: usize,
+}
+
+struct WalkShared {
+    queue: Mutex<WalkQueue>,
+    wake: Condvar,
+    abort: AtomicBool,
+    root_error: Mutex<Option<String>>,
+}
+
+#[derive(Default)]
+struct WorkerResult {
+    seen_paths: HashSet<String>,
+    failed_dirs: Vec<PathBuf>,
+    discovered_count: usize,
+    dir_mtimes: HashMap<String, i64>,
+}
+
+const REMOTE_WALK_WORKERS: usize = 6;
+const FLUSH_INTERVAL: Duration = Duration::from_millis(1500);
+
+/// Lists the tree with `workers` threads (a network share is latency bound, so several folders are read at once)
+/// and hands new or changed photos to the importer in batches while it keeps listing.
+fn walk_root(
+    root: &Path,
+    root_path: &str,
+    root_name: &str,
+    existing: &HashMap<String, (i64, i64, i64)>,
+    existing_thumbs: &HashSet<i64>,
+    known_dirs: &HashMap<String, i64>,
+    hidden_rules: &[String],
+    workers: usize,
+    tx: &mpsc::SyncSender<Vec<DiscoveredFile>>,
+    stats: &WalkStats,
+) -> Result<WalkOutcome, String> {
+    let root_mtime = fs::metadata(root).map(|m| dir_mtime_secs(&m)).unwrap_or(0);
+    let shared = WalkShared {
+        queue: Mutex::new(WalkQueue {
+            hot: VecDeque::from([(root.to_path_buf(), root_mtime)]),
+            cold: VecDeque::new(),
+            in_flight: 0,
+        }),
+        wake: Condvar::new(),
+        abort: AtomicBool::new(false),
+        root_error: Mutex::new(None),
+    };
+    let found = AtomicUsize::new(0);
+
+    let results: Vec<Result<WorkerResult, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.max(1))
+            .map(|_| {
+                let tx = tx.clone();
+                let (shared, found) = (&shared, &found);
+                scope.spawn(move || {
+                    walk_worker(root, root_path, root_name, existing, existing_thumbs, known_dirs, hidden_rules, &tx, stats, shared, found)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("Folder listing thread panicked".to_string())))
+            .collect()
     });
 
-    Ok(())
+    if let Some(err) = shared.root_error.lock().ok().and_then(|mut e| e.take()) {
+        return Err(err);
+    }
+    let mut outcome = WalkOutcome {
+        seen_paths: HashSet::new(),
+        failed_dirs: Vec::new(),
+        discovered_count: 0,
+        dir_mtimes: HashMap::new(),
+    };
+    for result in results {
+        let part = result?;
+        outcome.seen_paths.extend(part.seen_paths);
+        outcome.failed_dirs.extend(part.failed_dirs);
+        outcome.discovered_count += part.discovered_count;
+        outcome.dir_mtimes.extend(part.dir_mtimes);
+    }
+    Ok(outcome)
+}
+
+fn next_dir(shared: &WalkShared) -> Option<DirEntryItem> {
+    let mut q = shared.queue.lock().ok()?;
+    loop {
+        if shared.abort.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(item) = q.hot.pop_front().or_else(|| q.cold.pop_front()) {
+            q.in_flight += 1;
+            return Some(item);
+        }
+        if q.in_flight == 0 {
+            shared.wake.notify_all();
+            return None;
+        }
+        q = shared.wake.wait(q).ok()?;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_worker(
+    root: &Path,
+    root_path: &str,
+    root_name: &str,
+    existing: &HashMap<String, (i64, i64, i64)>,
+    existing_thumbs: &HashSet<i64>,
+    known_dirs: &HashMap<String, i64>,
+    hidden_rules: &[String],
+    tx: &mpsc::SyncSender<Vec<DiscoveredFile>>,
+    stats: &WalkStats,
+    shared: &WalkShared,
+    found: &AtomicUsize,
+) -> Result<WorkerResult, String> {
+    let mut out = WorkerResult::default();
+    let mut pending: Vec<DiscoveredFile> = Vec::with_capacity(CHUNK_SIZE);
+    let mut last_flush = Instant::now();
+
+    let flush = |pending: &mut Vec<DiscoveredFile>, last_flush: &mut Instant| -> Result<(), String> {
+        *last_flush = Instant::now();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        tx.send(std::mem::take(pending)).map_err(|_| {
+            shared.abort.store(true, Ordering::Relaxed);
+            shared.wake.notify_all();
+            "Scan cancelled".to_string()
+        })
+    };
+
+    while let Some((dir, dir_mtime)) = next_dir(shared) {
+        let step = walk_dir(
+            &dir, dir_mtime, root, root_name, existing, existing_thumbs, known_dirs, hidden_rules, stats, found,
+            &mut out, &mut pending, &mut last_flush, &flush,
+        );
+        match step {
+            Ok(Some((hot, cold))) => {
+                if let Ok(mut q) = shared.queue.lock() {
+                    for sub in hot.into_iter().rev() {
+                        q.hot.push_front(sub);
+                    }
+                    for sub in cold.into_iter().rev() {
+                        q.cold.push_front(sub);
+                    }
+                }
+            }
+            Ok(None) => {
+                if dir == root {
+                    if let Ok(mut e) = shared.root_error.lock() {
+                        *e = Some(format!("Folder unavailable ({})", root_path));
+                    }
+                    shared.abort.store(true, Ordering::Relaxed);
+                }
+                out.failed_dirs.push(dir);
+            }
+            Err(e) => {
+                if let Ok(mut q) = shared.queue.lock() {
+                    q.in_flight -= 1;
+                }
+                shared.wake.notify_all();
+                return Err(e);
+            }
+        }
+        if pending.len() >= 32 || (!pending.is_empty() && last_flush.elapsed() >= FLUSH_INTERVAL) {
+            flush(&mut pending, &mut last_flush)?;
+        }
+        if let Ok(mut q) = shared.queue.lock() {
+            q.in_flight -= 1;
+        }
+        shared.wake.notify_all();
+    }
+    flush(&mut pending, &mut last_flush)?;
+    Ok(out)
+}
+
+type FlushFn<'a> = dyn Fn(&mut Vec<DiscoveredFile>, &mut Instant) -> Result<(), String> + 'a;
+
+/// Lists one folder. `Ok(None)` means the folder could not be read.
+#[allow(clippy::too_many_arguments)]
+fn walk_dir(
+    dir: &Path,
+    dir_mtime: i64,
+    root: &Path,
+    root_name: &str,
+    existing: &HashMap<String, (i64, i64, i64)>,
+    existing_thumbs: &HashSet<i64>,
+    known_dirs: &HashMap<String, i64>,
+    hidden_rules: &[String],
+    stats: &WalkStats,
+    found: &AtomicUsize,
+    out: &mut WorkerResult,
+    pending: &mut Vec<DiscoveredFile>,
+    last_flush: &mut Instant,
+    flush: &FlushFn,
+) -> Result<Option<(Vec<DirEntryItem>, Vec<DirEntryItem>)>, String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(None);
+    };
+    stats.dirs.fetch_add(1, Ordering::Relaxed);
+    out.dir_mtimes.insert(dir.to_string_lossy().to_string(), dir_mtime);
+
+    let folder_rel = compute_folder_rel(dir, root, root_name);
+    if let Ok(mut f) = stats.folder.lock() {
+        f.clone_from(&folder_rel);
+    }
+
+    let mut subdirs = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            out.failed_dirs.push(dir.to_path_buf());
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            out.failed_dirs.push(dir.to_path_buf());
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            if should_skip_dir(&entry.file_name()) {
+                continue;
+            }
+            if !hidden_rules.is_empty() && db::in_hidden_folder(hidden_rules, &compute_folder_rel(&path, root, root_name)) {
+                out.failed_dirs.push(path);
+                continue;
+            }
+            let sub_mtime = entry.metadata().map(|m| dir_mtime_secs(&m)).unwrap_or(0);
+            subdirs.push((path, sub_mtime));
+            continue;
+        }
+        if !ft.is_file() || !is_supported_image(&path) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            out.failed_dirs.push(dir.to_path_buf());
+            continue;
+        };
+        let mtime = dir_mtime_secs(&meta);
+        let size = meta.len() as i64;
+
+        let full_path = path.to_string_lossy().to_string();
+        let filename = entry.file_name().to_string_lossy().to_string();
+
+        out.seen_paths.insert(full_path.clone());
+        out.discovered_count += 1;
+        stats.found.store(found.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+
+        let needs_process = match existing.get(&full_path) {
+            Some((id, old_mtime, old_size)) => *old_mtime != mtime || *old_size != size || !existing_thumbs.contains(id),
+            None => true,
+        };
+
+        if needs_process {
+            stats.needing.fetch_add(1, Ordering::Relaxed);
+            pending.push(DiscoveredFile { full_path, folder_rel: folder_rel.clone(), filename, mtime, size });
+            if pending.len() >= CHUNK_SIZE || last_flush.elapsed() >= FLUSH_INTERVAL {
+                flush(pending, last_flush)?;
+            }
+        }
+    }
+
+    Ok(Some(split_subdirs(subdirs, known_dirs)))
 }
 
 pub fn scan_root_with_progress(
@@ -601,10 +926,22 @@ pub fn scan_root_with_progress(
         current: 0,
         total: 0,
         message: format!("Scanning {}...", root_path),
+        ..Default::default()
     });
 
     let scan_start = Instant::now();
     let mut conn = db::init_db(db_path).map_err(|e| e.to_string())?;
+    let remote = db::is_root_remote(&conn, root_id);
+    if remote && !storage::probe_online(root_path) {
+        on_progress(ScanProgress {
+            phase: "done".into(),
+            current: 0,
+            total: 0,
+            message: format!("{} is offline - index left unchanged", root_path),
+            ..Default::default()
+        });
+        return Err(format!("Remote folder offline ({}): index left unchanged", root_path));
+    }
     let _ = db::set_root_incomplete(&conn, root_id, true);
     let existing = db::get_existing_for_root(&conn, root_id).map_err(|e| e.to_string())?;
     let existing_thumbs = load_existing_thumbs(thumbs_dir);
@@ -615,148 +952,65 @@ pub fn scan_root_with_progress(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "Root".into());
 
-    let mut seen_paths = HashSet::new();
-    let mut dir_queue = VecDeque::new();
-    dir_queue.push_back(root.to_path_buf());
-
-    let mut dirs_scanned: usize = 0;
-    let mut discovered_count: usize = 0;
+    let stats = WalkStats::default();
     let mut processed_count: usize = 0;
-    let mut total_needing_work: usize = 0;
-    let mut pending_chunk: Vec<DiscoveredFile> = Vec::with_capacity(CHUNK_SIZE);
+    let mut unreadable_count: usize = 0;
+    let walk_workers = if remote { REMOTE_WALK_WORKERS } else { 1 };
+    let known_dirs = db::get_folder_mtimes(&conn, root_id).unwrap_or_default();
+    let hidden_rules = db::get_hidden_folders(&conn).unwrap_or_default();
+    let hidden_ref = hidden_rules.as_slice();
+    let known_ref = &known_dirs;
+    let existing_ref = &existing;
+    let thumbs_ref = &existing_thumbs;
+    let stats_ref = &stats;
+    let root_name_ref = root_name.as_str();
 
-    while let Some(dir) = dir_queue.pop_front() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(err) => {
-                if dirs_scanned == 0 && dir == root {
-                    return Err(format!("Folder unavailable ({}): {}", root_path, err));
-                }
-                continue;
-            }
-        };
-        dirs_scanned += 1;
+    let walked = std::thread::scope(|scope| -> Result<WalkOutcome, String> {
+        let (tx, rx) = mpsc::sync_channel::<Vec<DiscoveredFile>>(4);
+        let walker = scope.spawn(move || {
+            let outcome = walk_root(root, root_path, root_name_ref, existing_ref, thumbs_ref, known_ref, hidden_ref, walk_workers, &tx, stats_ref);
+            stats_ref.listing_done.store(true, Ordering::Relaxed);
+            outcome
+        });
 
-        let folder_rel = compute_folder_rel(&dir, root, &root_name);
-
-        let mut subdirs = Vec::new();
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if ft.is_dir() {
-                if should_skip_dir(&entry.file_name()) {
-                    continue;
-                }
-                subdirs.push(path);
-                continue;
-            }
-            if !ft.is_file() || !is_supported_image(&path) {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let size = meta.len() as i64;
-
-            let full_path = path.to_string_lossy().to_string();
-            let filename = entry.file_name().to_string_lossy().to_string();
-
-            seen_paths.insert(full_path.clone());
-            discovered_count += 1;
-
-            let needs_process = match existing.get(&full_path) {
-                Some((id, old_mtime, old_size)) => {
-                    *old_mtime != mtime || *old_size != size || !existing_thumbs.contains(id)
-                }
-                None => true,
-            };
-
-            if needs_process {
-                total_needing_work += 1;
-                pending_chunk.push(DiscoveredFile {
-                    full_path,
-                    folder_rel: folder_rel.clone(),
-                    filename,
-                    mtime,
-                    size,
-                });
-
-                if pending_chunk.len() >= CHUNK_SIZE {
-                    process_and_commit_chunk(
-                        &mut conn,
-                        thumbs_dir,
-                        root_id,
-                        &pending_chunk,
-                        &mut processed_count,
-                        total_needing_work,
-                        on_progress,
-                    )?;
-                    pending_chunk.clear();
+        let importer = (|| -> Result<(), String> {
+            loop {
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(chunk) => {
+                        let unreadable = index_chunk_to_db(&mut conn, thumbs_dir, root_id, &chunk)?;
+                        unreadable_count += unreadable;
+                        processed_count += chunk.len() - unreadable;
+                        on_progress(stats_ref.progress("batch", processed_count));
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        on_progress(stats_ref.progress("discovering", processed_count));
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 }
             }
-        }
+        })();
+        drop(rx);
+        let outcome = walker.join().map_err(|_| "Folder listing thread panicked".to_string())?;
+        importer?;
+        outcome
+    })?;
 
-        // Sort subfolders deterministically and push to front so each subtree finishes together
-        subdirs.sort();
-        for sub in subdirs.into_iter().rev() {
-            dir_queue.push_front(sub);
-        }
+    let WalkOutcome { seen_paths, failed_dirs, discovered_count, dir_mtimes } = walked;
 
-        // Flush remaining photos of this folder if chunk has built up, or emit discovery heartbeat
-        if pending_chunk.len() >= 32 || (dir_queue.is_empty() && !pending_chunk.is_empty()) {
-            process_and_commit_chunk(
-                &mut conn,
-                thumbs_dir,
-                root_id,
-                &pending_chunk,
-                &mut processed_count,
-                total_needing_work,
-                on_progress,
-            )?;
-            pending_chunk.clear();
-        } else if dirs_scanned % 8 == 0 {
-            on_progress(ScanProgress {
-                phase: "discovering".into(),
-                current: processed_count,
-                total: total_needing_work,
-                message: format!(
-                    "Scanning ({} folders, {} photos found) — {}",
-                    dirs_scanned, discovered_count, folder_rel
-                ),
-            });
-        }
-    }
-
-    if !pending_chunk.is_empty() {
-        process_and_commit_chunk(
-            &mut conn,
-            thumbs_dir,
-            root_id,
-            &pending_chunk,
-            &mut processed_count,
-            total_needing_work,
-            on_progress,
-        )?;
-        pending_chunk.clear();
+    if remote_scan_looks_offline(remote, discovered_count, existing.len()) {
+        let _ = db::set_root_incomplete(&conn, root_id, false);
+        on_progress(ScanProgress {
+            phase: "done".into(),
+            current: processed_count,
+            total: processed_count,
+            message: format!("{} looks empty or offline - nothing removed", root_path),
+            ..Default::default()
+        });
+        return Err(format!("Remote folder looks empty or offline ({}): nothing removed", root_path));
     }
 
     // Remove deleted files from DB only after full tree traversal completed
-    let mut to_delete: Vec<i64> = existing
-        .iter()
-        .filter(|(p, _)| !seen_paths.contains(*p))
-        .map(|(_, (id, _, _))| *id)
-        .collect();
+    let mut to_delete = missing_photo_ids(&existing, &seen_paths, &failed_dirs);
 
     if !to_delete.is_empty() {
         let known_ids: HashSet<i64> = existing.values().map(|(id, _, _)| *id).collect();
@@ -780,6 +1034,7 @@ pub fn scan_root_with_progress(
         tx.commit().map_err(|e| e.to_string())?;
     }
 
+    let _ = db::save_folder_mtimes(&mut conn, root_id, &dir_mtimes);
     let _ = db::set_root_incomplete(&conn, root_id, false);
     let elapsed = scan_start.elapsed().as_secs_f64();
     let msg = if processed_count == 0 && to_delete.is_empty() {
@@ -787,14 +1042,37 @@ pub fn scan_root_with_progress(
     } else {
         format!("{} photos indexed ({:.2} s)", processed_count, elapsed)
     };
+    let msg = if unreadable_count > 0 {
+        format!("{msg} - {unreadable_count} unreadable, scan again to retry")
+    } else {
+        msg
+    };
     on_progress(ScanProgress {
         phase: "done".into(),
         current: processed_count,
         total: processed_count,
         message: msg,
+        ..Default::default()
     });
 
     Ok(())
+}
+
+fn remote_scan_looks_offline(remote: bool, discovered: usize, indexed: usize) -> bool {
+    remote && discovered == 0 && indexed > 0
+}
+
+fn missing_photo_ids(
+    existing: &HashMap<String, (i64, i64, i64)>,
+    seen_paths: &HashSet<String>,
+    unreadable_dirs: &[PathBuf],
+) -> Vec<i64> {
+    existing
+        .iter()
+        .filter(|(path, _)| !seen_paths.contains(*path))
+        .filter(|(path, _)| !unreadable_dirs.iter().any(|dir| Path::new(path.as_str()).starts_with(dir)))
+        .map(|(_, (id, _, _))| *id)
+        .collect()
 }
 
 pub fn extract_import_date(path: &Path, mtime: i64) -> (i32, u32, u32) {
@@ -913,6 +1191,7 @@ pub fn import_folder_with_progress(
         current: 0,
         total: 0,
         message: format!("Scanning import source {}...", source_dir.display()),
+        ..Default::default()
     });
 
     let mut source_files: Vec<(PathBuf, String, i64, i64)> = Vec::new();
@@ -987,10 +1266,8 @@ pub fn import_folder_with_progress(
             phase: "import_batch".into(),
             current,
             total,
-            message: format!(
-                "Importing ({}/{}): {} copied, {} skipped",
-                current, total, imported, skipped
-            ),
+            message: format!("Copying photos: {} copied, {} skipped", imported, skipped),
+            ..Default::default()
         });
         Ok(())
     };
@@ -1081,13 +1358,8 @@ pub fn import_folder_with_progress(
                 phase: "importing".into(),
                 current: idx + 1,
                 total,
-                message: format!(
-                    "Importing ({}/{}): {} copied, {} skipped",
-                    idx + 1,
-                    total,
-                    imported,
-                    skipped
-                ),
+                message: format!("Copying photos: {} copied, {} skipped", imported, skipped),
+                ..Default::default()
             });
         }
     }
@@ -1097,6 +1369,29 @@ pub fn import_folder_with_progress(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_photo_ids_protects_photos_under_unreadable_dirs() {
+        let mut existing = HashMap::new();
+        existing.insert("D:/Fotos/a/gone.jpg".to_string(), (1, 0, 0));
+        existing.insert("D:/Fotos/b/x/blocked.jpg".to_string(), (2, 0, 0));
+        existing.insert("D:/Fotos/b2/other.jpg".to_string(), (3, 0, 0));
+        existing.insert("D:/Fotos/a/kept.jpg".to_string(), (4, 0, 0));
+        let seen: HashSet<String> = ["D:/Fotos/a/kept.jpg".to_string()].into_iter().collect();
+        let unreadable = vec![PathBuf::from("D:/Fotos/b")];
+
+        let mut ids = missing_photo_ids(&existing, &seen, &unreadable);
+        ids.sort();
+        assert_eq!(ids, vec![1, 3]);
+    }
+
+    #[test]
+    fn remote_scan_looks_offline_only_for_remote_roots_that_lost_everything() {
+        assert!(remote_scan_looks_offline(true, 0, 120));
+        assert!(!remote_scan_looks_offline(false, 0, 120));
+        assert!(!remote_scan_looks_offline(true, 0, 0));
+        assert!(!remote_scan_looks_offline(true, 5, 120));
+    }
+
     use super::*;
     use std::sync::Mutex;
 
@@ -1148,6 +1443,188 @@ mod tests {
         let conn = db::init_db(&db_path).unwrap();
         assert_eq!(db::get_sidebar_tree(&conn).unwrap().total, 2);
         drop(conn);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn split_subdirs_lists_changed_and_unknown_folders_first_newest_name_first() {
+        let known: HashMap<String, i64> = [("r/2024".to_string(), 10), ("r/2025".to_string(), 20), ("r/2026".to_string(), 30)]
+            .into_iter()
+            .collect();
+        let subdirs = vec![
+            (PathBuf::from("r/2024"), 10),
+            (PathBuf::from("r/2025"), 99),
+            (PathBuf::from("r/2026"), 30),
+            (PathBuf::from("r/2027"), 5),
+        ];
+        let (hot, cold) = split_subdirs(subdirs, &known);
+        let names = |v: Vec<DirEntryItem>| v.into_iter().map(|(p, _)| p.to_string_lossy().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(hot), vec!["r/2027", "r/2025"]);
+        assert_eq!(names(cold), vec!["r/2026", "r/2024"]);
+    }
+
+    #[test]
+    fn scan_remembers_folder_mtimes_and_still_finds_new_files_in_unchanged_looking_folders() {
+        let base = std::env::temp_dir().join("picauri_folder_state_test");
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("fotos");
+        fs::create_dir_all(root.join("2025/01")).unwrap();
+        fs::create_dir_all(root.join("2026/01")).unwrap();
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]));
+        img.save(root.join("2025/01/a.jpg")).unwrap();
+        img.save(root.join("2026/01/b.jpg")).unwrap();
+
+        let db_path = base.join("library.db");
+        let thumbs_dir = base.join("thumbs");
+        let root_str = root.to_string_lossy().to_string();
+        let id = db::add_or_get_root(&db::init_db(&db_path).unwrap(), &root_str).unwrap();
+
+        scan_root_with_progress(&db_path, &thumbs_dir, id, &root_str, &|_| {}).unwrap();
+        let known = db::get_folder_mtimes(&db::init_db(&db_path).unwrap(), id).unwrap();
+        assert_eq!(known.len(), 5);
+
+        img.save(root.join("2025/01/new.jpg")).unwrap();
+        scan_root_with_progress(&db_path, &thumbs_dir, id, &root_str, &|_| {}).unwrap();
+        let conn = db::init_db(&db_path).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM photos WHERE root_id = ?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(count, 3);
+
+        db::remove_root(&conn, id, &thumbs_dir).unwrap();
+        assert!(db::get_folder_mtimes(&conn, id).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_skips_hidden_folders_keeps_their_photos_and_picks_them_up_after_unhide() {
+        let base = std::env::temp_dir().join("picauri_hidden_skip_test");
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("fotos");
+        fs::create_dir_all(root.join("keep")).unwrap();
+        fs::create_dir_all(root.join("secret/sub")).unwrap();
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([1, 2, 3]));
+        img.save(root.join("keep/a.jpg")).unwrap();
+        img.save(root.join("secret/b.jpg")).unwrap();
+
+        let db_path = base.join("library.db");
+        let thumbs_dir = base.join("thumbs");
+        let root_str = root.to_string_lossy().to_string();
+        let mut conn = db::init_db(&db_path).unwrap();
+        let id = db::add_or_get_root(&conn, &root_str).unwrap();
+        let count = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM photos WHERE root_id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+
+        scan_root_with_progress(&db_path, &thumbs_dir, id, &root_str, &|_| {}).unwrap();
+        assert_eq!(count(&conn), 2);
+
+        db::set_folder_hidden(&mut conn, "secret", true).unwrap();
+        img.save(root.join("secret/sub/new.jpg")).unwrap();
+        fs::remove_file(root.join("secret/b.jpg")).unwrap();
+        scan_root_with_progress(&db_path, &thumbs_dir, id, &root_str, &|_| {}).unwrap();
+        assert_eq!(count(&conn), 2, "hidden folder is neither read nor cleaned up");
+
+        db::set_folder_hidden(&mut conn, "secret", false).unwrap();
+        scan_root_with_progress(&db_path, &thumbs_dir, id, &root_str, &|_| {}).unwrap();
+        assert_eq!(count(&conn), 2, "b.jpg is gone, sub/new.jpg is found");
+        let found: i64 = conn
+            .query_row("SELECT COUNT(*) FROM photos WHERE filename = 'new.jpg'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(found, 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parallel_walk_of_a_remote_root_indexes_every_photo_once() {
+        let base = std::env::temp_dir().join("picauri_parallel_walk_test");
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("share");
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([40, 50, 60]));
+        for y in 0..4 {
+            for m in 0..5 {
+                let dir = root.join(format!("{}/{:02}", 2020 + y, m + 1));
+                fs::create_dir_all(&dir).unwrap();
+                for f in 0..3 {
+                    img.save(dir.join(format!("p{f}.jpg"))).unwrap();
+                }
+            }
+        }
+        let db_path = base.join("library.db");
+        let thumbs_dir = base.join("thumbs");
+        let root_str = root.to_string_lossy().to_string();
+        let conn = db::init_db(&db_path).unwrap();
+        let id = db::add_or_get_root(&conn, &root_str).unwrap();
+        db::set_root_remote(&conn, id, true).unwrap();
+        drop(conn);
+
+        scan_root_with_progress(&db_path, &thumbs_dir, id, &root_str, &|_| {}).unwrap();
+        let conn = db::init_db(&db_path).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM photos WHERE root_id = ?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(count, 60);
+        assert_eq!(db::get_folder_mtimes(&conn, id).unwrap().len(), 1 + 4 + 20);
+        drop(conn);
+
+        fs::remove_dir_all(root.join("2021")).unwrap();
+        scan_root_with_progress(&db_path, &thumbs_dir, id, &root_str, &|_| {}).unwrap();
+        let conn = db::init_db(&db_path).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM photos WHERE root_id = ?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(count, 45);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_cleans_local_roots_but_protects_remote_roots_that_look_offline() {
+        let base = std::env::temp_dir().join("picauri_remote_policy_test");
+        let _ = fs::remove_dir_all(&base);
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([90, 100, 110]));
+        let db_path = base.join("library.db");
+        let thumbs_dir = base.join("thumbs");
+        fs::create_dir_all(&base).unwrap();
+
+        let setup = |name: &str| {
+            let root = base.join(name);
+            for sub in ["keep", "drop"] {
+                fs::create_dir_all(root.join(sub)).unwrap();
+                img.save(root.join(sub).join("p.jpg")).unwrap();
+            }
+            let conn = db::init_db(&db_path).unwrap();
+            let id = db::add_or_get_root(&conn, &root.to_string_lossy()).unwrap();
+            (root, id)
+        };
+        let count = |root_id: i64| -> i64 {
+            let conn = db::init_db(&db_path).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM photos WHERE root_id = ?1", [root_id], |r| r.get(0)).unwrap()
+        };
+        let scan = |root: &Path, id: i64| {
+            scan_root_with_progress(&db_path, &thumbs_dir, id, &root.to_string_lossy(), &|_| {})
+        };
+
+        let (local, local_id) = setup("local");
+        scan(&local, local_id).unwrap();
+        assert_eq!(count(local_id), 2);
+        fs::remove_dir_all(local.join("drop")).unwrap();
+        scan(&local, local_id).unwrap();
+        assert_eq!(count(local_id), 1);
+        fs::remove_dir_all(local.join("keep")).unwrap();
+        scan(&local, local_id).unwrap();
+        assert_eq!(count(local_id), 0);
+
+        let (remote, remote_id) = setup("remote");
+        db::set_root_remote(&db::init_db(&db_path).unwrap(), remote_id, true).unwrap();
+        scan(&remote, remote_id).unwrap();
+        assert_eq!(count(remote_id), 2);
+
+        fs::remove_dir_all(remote.join("drop")).unwrap();
+        scan(&remote, remote_id).unwrap();
+        assert_eq!(count(remote_id), 1);
+
+        fs::remove_dir_all(remote.join("keep")).unwrap();
+        assert!(scan(&remote, remote_id).is_err());
+        assert_eq!(count(remote_id), 1);
+
+        fs::remove_dir_all(&remote).unwrap();
+        assert!(scan(&remote, remote_id).is_err());
+        assert_eq!(count(remote_id), 1);
 
         let _ = fs::remove_dir_all(&base);
     }

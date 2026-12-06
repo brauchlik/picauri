@@ -28,8 +28,12 @@
     }
   }
 
+  const OFFLINE_SVG =
+    '<svg class="offline-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3l18 18"/><path d="M17.5 17.5H7a4.5 4.5 0 0 1-.6-8.96M9.9 5.4A6 6 0 0 1 18 9.6a4 4 0 0 1 3.4 4.5"/></svg>';
+
   const state = {
     libraryTotal: null,
+    offlineRoots: new Set(),
     filter: {
       year: null,
       month: null,
@@ -325,9 +329,7 @@
     el("count-all").textContent = tree.total;
     state.libraryTotal = tree.total;
     el("count-favs").textContent = tree.favorites ?? 0;
-    const hiddenCount = tree.hidden ?? 0;
-    el("count-hidden").textContent = hiddenCount;
-    el("nav-hidden").classList.toggle("hidden", hiddenCount === 0 && state.activeKey !== "hidden");
+    state.hiddenCount = tree.hidden ?? 0;
     state.allTags = tree.tags || [];
     state.albums = tree.albums || [];
     state.roots = tree.roots || [];
@@ -339,7 +341,6 @@
 
     el("nav-all").classList.toggle("active", state.activeKey === "all");
     el("nav-favs").classList.toggle("active", state.activeKey === "favs");
-    el("nav-hidden").classList.toggle("active", state.activeKey === "hidden");
     el("nav-albums-head")?.classList.toggle("active", state.activeKey === "albums-overview");
     el("nav-folders-head")?.classList.toggle("active", state.activeKey === "folders-overview");
 
@@ -518,11 +519,13 @@
             fullPath: acc,
             totalCount: 0,
             coverPhotoId: null,
+            rootIds: new Set(),
             children: new Map(),
           });
         }
         cur = cur.children.get(part);
         cur.totalCount += f.count;
+        for (const rid of f.root_ids || []) cur.rootIds.add(rid);
         if (cur.coverPhotoId == null && f.cover_photo_id != null) {
           cur.coverPhotoId = f.cover_photo_id;
         }
@@ -592,6 +595,13 @@
       cnt.textContent = String(node.totalCount);
 
       fBtn.appendChild(left);
+      if (node.rootIds.size > 0 && [...node.rootIds].every(rootOffline)) {
+        const dot = document.createElement("span");
+        dot.className = "offline-dot";
+        dot.title = "Offline: folder not reachable";
+        dot.innerHTML = OFFLINE_SVG;
+        fBtn.appendChild(dot);
+      }
       fBtn.appendChild(cnt);
       fBtn.onclick = () => {
         if (hasChildren && !isExpanded) {
@@ -603,6 +613,10 @@
           node.fullPath
         );
       };
+      fBtn.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        openFolderCtxMenu(e.clientX, e.clientY, node);
+      });
       foldersTree.appendChild(fBtn);
 
       if (hasChildren && isExpanded) {
@@ -804,6 +818,36 @@
     el("ctx-menu").classList.add("hidden");
   }
 
+  function placeCtxMenu(menu, x, y) {
+    menu.classList.remove("hidden");
+    const rect = menu.getBoundingClientRect();
+    menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - rect.width - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`;
+  }
+
+  function openFolderCtxMenu(x, y, node) {
+    const menu = el("ctx-menu");
+    menu.innerHTML = "";
+    const btn = document.createElement("button");
+    btn.className = "ctx-item";
+    btn.title = "Hide this folder and its subfolders from all views; unhide later in Settings";
+    btn.innerHTML = "<span>Hide folder</span>";
+    btn.onclick = async () => {
+      closeCtxMenu();
+      const n = await invoke("set_folder_hidden", { folderRel: node.fullPath, hidden: true });
+      el("status-text").textContent = `Hid folder "${node.name}" (${n} ${n === 1 ? "photo" : "photos"}) - unhide it in Settings`;
+      const active = state.filter.folder_rel;
+      if (active && (active === node.fullPath || active.startsWith(`${node.fullPath}/`))) {
+        await selectFilter("all", { year: null, month: null, folder_rel: null, favorites_only: false, tag: null, album_id: null }, "All Photos");
+      } else {
+        await loadPhotos();
+      }
+      await refreshSidebar();
+    };
+    menu.appendChild(btn);
+    placeCtxMenu(menu, x, y);
+  }
+
   function openCtxMenu(x, y, clickedPhoto, clickedIdx) {
     const menu = el("ctx-menu");
     menu.innerHTML = "";
@@ -932,14 +976,18 @@
       await refreshSidebar();
       await loadPhotos();
     }, targetIds.length > 1 ? `${targetIds.length}` : "");
+    if (isHiddenView && clickedPhoto.folder_rel) {
+      const folderName = clickedPhoto.folder_rel.split("/").pop();
+      addItem(`Unhide folder "${folderName}"`, async () => {
+        await invoke("set_folder_hidden", { folderRel: clickedPhoto.folder_rel, hidden: false });
+        state.selectedIds.clear();
+        await refreshSidebar();
+        await loadPhotos();
+      });
+    }
     addItem("Show in Explorer", () => invoke("reveal_in_explorer", { photoId: clickedPhoto.id }));
 
-    menu.classList.remove("hidden");
-    const rect = menu.getBoundingClientRect();
-    const left = Math.min(x, window.innerWidth - rect.width - 8);
-    const top = Math.min(y, window.innerHeight - rect.height - 8);
-    menu.style.left = `${Math.max(8, left)}px`;
-    menu.style.top = `${Math.max(8, top)}px`;
+    placeCtxMenu(menu, x, y);
   }
 
   window.addEventListener("click", (e) => {
@@ -1035,6 +1083,7 @@
       const card = document.createElement("button");
       card.type = "button";
       card.className = "collection-card";
+      card.title = sub.kind === "folders" ? item.fullPath : (item.name ?? "");
 
       const thumb = document.createElement("div");
       thumb.className = "collection-thumb";
@@ -1114,6 +1163,61 @@
     return sub.items.length;
   }
 
+  const rootOffline = (rootId) => state.offlineRoots.has(rootId);
+
+  function applyCardOffline(card, p) {
+    const off = rootOffline(p.root_id);
+    card.classList.toggle("offline", off);
+    const badge = card.querySelector(".card-offline");
+    if (off && !badge) {
+      const b = document.createElement("span");
+      b.className = "card-offline";
+      b.title = "Offline: original not available";
+      b.innerHTML = OFFLINE_SVG;
+      card.appendChild(b);
+    } else if (!off && badge) {
+      badge.remove();
+    }
+  }
+
+  function offlineRootNames() {
+    return state.roots
+      .filter((r) => rootOffline(r.id))
+      .map((r) => r.path.split(/[\\/]/).filter(Boolean).pop() || r.path);
+  }
+
+  function renderOfflineUI() {
+    const names = offlineRootNames();
+    const note = el("offline-note");
+    note.classList.toggle("hidden", names.length === 0);
+    note.innerHTML = names.length ? `${OFFLINE_SVG} Offline: ${names.join(", ")}` : "";
+    const byId = new Map(state.photos.map((p) => [p.id, p]));
+    document.querySelectorAll(".photo-card").forEach((card) => {
+      const p = byId.get(Number(card.dataset.photoId));
+      if (p) applyCardOffline(card, p);
+    });
+    if (state.lightboxIndex >= 0) renderLightboxPhoto();
+  }
+
+  async function refreshRootStatus() {
+    if (!state.roots.some((r) => r.is_remote)) {
+      if (state.offlineRoots.size > 0) {
+        state.offlineRoots = new Set();
+        renderOfflineUI();
+      }
+      return;
+    }
+    const statuses = await invoke("check_roots").catch(() => null);
+    if (!statuses) return;
+    const next = new Set(statuses.filter((s) => !s.online).map((s) => s.root_id));
+    const changed = next.size !== state.offlineRoots.size || [...next].some((id) => !state.offlineRoots.has(id));
+    state.offlineRoots = next;
+    if (changed) {
+      renderOfflineUI();
+      await refreshSidebar();
+    }
+  }
+
   function createPhotoCard(p, idx, isSearching) {
     const card = document.createElement("div");
     const isSel = state.selectedIds.has(p.id);
@@ -1159,6 +1263,7 @@
     }
     card.appendChild(chk);
     card.appendChild(star);
+    applyCardOffline(card, p);
 
     card.onclick = (e) => {
       if (e.ctrlKey || e.metaKey || e.shiftKey || state.selectedIds.size > 0) {
@@ -1272,6 +1377,7 @@
             selBtn.className = "day-select-btn";
             selBtn._dayPhotoIds = ids;
             selBtn.textContent = "Select all";
+            selBtn.title = "Select or deselect all photos of this day";
             selBtn.onclick = () => {
               const allSelected = ids.length > 0 && ids.every((id) => state.selectedIds.has(id));
               for (const id of ids) {
@@ -1327,7 +1433,8 @@
   }
 
   let loadReqSeq = 0;
-  async function loadPhotos() {
+  // quiet: background refresh while a scan runs; no dimming, and the grid is only rebuilt when the photo list changed.
+  async function loadPhotos({ quiet = false } = {}) {
     const reqId = ++loadReqSeq;
     syncViewBar();
     const sub = getSubcollectionsForView();
@@ -1361,16 +1468,20 @@
 
     el("collection-grid").classList.add("hidden");
     el("collection-grid").innerHTML = "";
-    setGridLoading(true);
+    if (!quiet) setGridLoading(true);
     try {
       const photos = await fetchPhotos();
       if (reqId !== loadReqSeq) return;
+      if (quiet && photos.length === state.photos.length && photos.every((p, i) => p.id === state.photos[i].id)) return;
+      const main = document.querySelector(".main-area");
+      const scrollTop = quiet && main ? main.scrollTop : null;
       state.photos = photos;
       const validIds = new Set(photos.map((p) => p.id));
       for (const id of Array.from(state.selectedIds)) {
         if (!validIds.has(id)) state.selectedIds.delete(id);
       }
       renderGrid();
+      if (scrollTop !== null) main.scrollTop = scrollTop;
     } finally {
       if (reqId === loadReqSeq) setGridLoading(false);
     }
@@ -1455,7 +1566,7 @@
 
     let props = null;
     try {
-      props = await invoke("get_photo_properties", { photoId: p.id });
+      if (!rootOffline(p.root_id)) props = await invoke("get_photo_properties", { photoId: p.id });
     } catch {
       props = null;
     }
@@ -1566,7 +1677,13 @@
       clearTimeout(lbSpinTimer);
       lbSpin.classList.add("hidden");
     };
-    lbImg.src = photoUrl("full", p.id);
+    const offline = rootOffline(p.root_id);
+    el("lb-stage").classList.toggle("is-offline", offline);
+    el("lb-offline").classList.toggle("hidden", !offline);
+    el("lb-offline").innerHTML = offline ? `${OFFLINE_SVG} Offline: showing thumbnail, original not available` : "";
+    el("lb-reveal").disabled = offline;
+    el("wb-save").disabled = offline;
+    lbImg.src = photoUrl(offline ? "thumb" : "full", p.id);
     if (lbImg.complete) {
       clearTimeout(lbSpinTimer);
       lbSpin.classList.add("hidden");
@@ -1579,18 +1696,18 @@
     el("wb-warmth").value = "0";
     el("wb-warmth-val").textContent = "0";
 
-    el("lb-details").textContent = formatLbSummary(p);
+    el("lb-details").textContent = formatLbSummary(p) + (offline ? " · ⚠ Offline" : "");
     el("lb-index").textContent = `${state.lightboxIndex + 1} / ${state.photos.length}`;
 
     el("lb-caption").value = p.caption || "";
-    el("wb-revert").disabled = !p.has_original;
+    el("wb-revert").disabled = !p.has_original || offline;
     el("wb-save-status").textContent = p.has_original ? "Original backed up in .picasaoriginals" : "";
 
     renderLightboxFav(p);
     renderLightboxTags(p);
     renderPhotoProperties(p);
 
-    if (state.photos.length > 1) {
+    if (state.photos.length > 1 && !offline) {
       const next = state.photos[(state.lightboxIndex + 1) % state.photos.length];
       const preload = new Image();
       preload.crossOrigin = "anonymous";
@@ -1900,23 +2017,23 @@
   el("nav-favs").onclick = () => {
     selectFilter("favs", { year: null, month: null, folder_rel: null, favorites_only: true, tag: null, album_id: null }, "★ Favorites");
   };
-  el("nav-hidden").onclick = () => {
+  function showHiddenPhotos() {
+    closeFolderManager();
     selectFilter("hidden", { year: null, month: null, folder_rel: null, favorites_only: false, hidden_only: true, tag: null, album_id: null }, "Hidden");
-  };
+  }
 
   const triggerPick = async (scanMode = null) => {
     try {
       await invoke("pick_and_scan_folder", { scanMode });
     } catch (err) {
-      el("progress-wrap").classList.remove("hidden");
+      showProgress({ phase: "done", message: `Error: ${err?.message || err}` });
       el("progress-fill").style.width = "0%";
-      el("progress-text").textContent = `Error: ${err?.message || err}`;
     }
   };
   el("btn-empty-pick").onclick = () => triggerPick();
 
   // Add content dialog
-  let addScanMode = "always";
+  let addScanMode = "auto";
   function openAddModal() {
     const hasMain = !!state.settings?.main_root_id;
     el("add-import-go").disabled = !hasMain;
@@ -1950,13 +2067,100 @@
       el("add-import-hint").textContent = String(err?.message || err);
     }
   };
+  let lastScanEventAt = 0;
+  const SCAN_BUSY_MESSAGE = "A scan is already running. Try again when it has finished.";
+
+  // Line 1 = "Importing x / nn" while photos are counted, else the message; line 2 = what is going on.
+  function showProgress({ phase, current = 0, total = 0, message = "", open_ended: openEnded = false }) {
+    const counting = phase !== "done" && total > 0;
+    const headline = counting ? `Importing ${current} / ${total}` : message;
+    const wrap = el("progress-wrap");
+    wrap.classList.remove("hidden");
+    wrap.classList.toggle("is-done", phase === "done");
+    el("progress-text").textContent = headline;
+    el("progress-detail").textContent = counting ? message : "";
+    el("status-text").textContent = headline;
+    // While folders are still being listed the total keeps growing and the importer is usually ahead of it,
+    // so a percentage would sit near 100%; show a moving bar until the listing is complete.
+    const fill = el("progress-fill");
+    const indeterminate = phase !== "done" && (openEnded || !counting);
+    fill.classList.toggle("indeterminate", indeterminate);
+    fill.style.width = indeterminate
+      ? ""
+      : counting
+        ? `${Math.min(100, Math.round((current / total) * 100))}%`
+        : "100%";
+  }
+
+  function showScanStarting(message) {
+    showProgress({ phase: "starting", message });
+  }
+
+  function showScanNotStarted() {
+    const askedAt = Date.now();
+    showProgress({ phase: "done", message: SCAN_BUSY_MESSAGE });
+    el("progress-fill").style.width = "0%";
+    setTimeout(() => {
+      if (lastScanEventAt < askedAt) el("progress-wrap").classList.add("hidden");
+    }, 3000);
+  }
+
   el("btn-rescan").onclick = async () => {
     closeFolderManager();
-    await invoke("rescan_all");
+    showScanStarting("Starting rescan...");
+    const started = await invoke("rescan_all").catch(() => false);
+    if (!started) showScanNotStarted();
   };
+
+  let hiddenListSeq = 0;
+  async function renderHiddenFolders() {
+    const seq = ++hiddenListSeq;
+    const folders = await invoke("list_hidden_folders").catch(() => []);
+    if (seq !== hiddenListSeq) return;
+    const hiddenPhotos = state.hiddenCount ?? 0;
+    el("fm-hidden-status").textContent = folders.length
+      ? `${folders.length} hidden ${folders.length === 1 ? "folder" : "folders"} (with subfolders)`
+      : "None - right-click a folder in the sidebar to hide it";
+    const showBtn = el("fm-hidden-show");
+    showBtn.textContent = `Show hidden photos (${hiddenPhotos})`;
+    showBtn.disabled = hiddenPhotos === 0;
+
+    const list = el("fm-hidden-list");
+    list.innerHTML = "";
+    for (const f of folders) {
+      const row = document.createElement("div");
+      row.className = "fm-row";
+      const info = document.createElement("div");
+      info.className = "fm-info";
+      const path = document.createElement("div");
+      path.className = "fm-path";
+      path.title = f.folder_rel;
+      path.textContent = f.folder_rel;
+      const meta = document.createElement("div");
+      meta.className = "fm-meta";
+      meta.textContent = `${f.photo_count} ${f.photo_count === 1 ? "photo" : "photos"}`;
+      info.appendChild(path);
+      info.appendChild(meta);
+      const unhide = document.createElement("button");
+      unhide.className = "btn btn-sm";
+      unhide.textContent = "Unhide";
+      unhide.title = "Show this folder and its subfolders in all views again";
+      unhide.onclick = async () => {
+        await invoke("set_folder_hidden", { folderRel: f.folder_rel, hidden: false });
+        await refreshSidebar();
+        await loadPhotos();
+      };
+      row.appendChild(info);
+      row.appendChild(unhide);
+      list.appendChild(row);
+    }
+  }
+
+  el("fm-hidden-show").onclick = showHiddenPhotos;
 
   // Settings & Folder Manager
   function renderFolderManager() {
+    renderHiddenFolders();
     const list = el("fm-list");
     list.innerHTML = "";
     el("fm-import-pattern").value = state.settings?.import_pattern || "{yyyy}/{yyyy}-{MM}";
@@ -1970,9 +2174,9 @@
     }
 
     const modes = [
-      { key: "always", label: "Always" },
-      { key: "once", label: "Once" },
-      { key: "never", label: "Off" },
+      { key: "always", label: "Always", tip: "Rescan this folder at every start and on Rescan; missing photos are removed from the index" },
+      { key: "once", label: "Once", tip: "Scan once, then only on demand (↻). Only resumes if a scan was interrupted" },
+      { key: "never", label: "Off", tip: "Never scan this folder automatically; the index is kept as is" },
     ];
 
     for (const r of state.roots) {
@@ -1993,6 +2197,7 @@
       const countText = `${r.photo_count ?? 0} ${(r.photo_count ?? 0) === 1 ? "photo" : "photos"}`;
       const parts = [countText];
       if (isMain) parts.push("Main Photo Library");
+      if (r.is_remote) parts.push(rootOffline(r.id) ? "Remote · offline" : "Remote");
       if (r.scan_incomplete) parts.push("Scan incomplete");
       metaEl.textContent = parts.join(" · ");
 
@@ -2011,12 +2216,24 @@
         await refreshSidebar();
       };
 
+      const remoteBtn = document.createElement("button");
+      remoteBtn.className = `btn btn-sm fm-remote-btn ${r.is_remote ? "active" : ""}`;
+      remoteBtn.textContent = "Remote";
+      remoteBtn.title =
+        "Network or removable folder. Missing photos are only removed from the index while the folder is online; remote folders default to scan once.";
+      remoteBtn.onclick = async () => {
+        await invoke("set_root_remote", { rootId: r.id, remote: !r.is_remote });
+        await refreshSidebar();
+        await refreshRootStatus();
+      };
+
       const seg = document.createElement("div");
       seg.className = "seg-group";
       for (const m of modes) {
         const b = document.createElement("button");
         b.className = `seg-btn ${r.scan_mode === m.key ? "active" : ""}`;
         b.textContent = m.label;
+        b.title = m.tip;
         b.onclick = async () => {
           await invoke("set_root_scan_mode", { rootId: r.id, scanMode: m.key });
           r.scan_mode = m.key;
@@ -2031,7 +2248,9 @@
       scanBtn.textContent = "↻";
       scanBtn.onclick = async () => {
         closeFolderManager();
-        await invoke("scan_single_root", { rootId: r.id });
+        showScanStarting(`Scanning ${r.path}...`);
+        const started = await invoke("scan_single_root", { rootId: r.id }).catch(() => false);
+        if (!started) showScanNotStarted();
       };
 
       const delBtn = document.createElement("button");
@@ -2045,6 +2264,7 @@
       };
 
       actions.appendChild(libBtn);
+      actions.appendChild(remoteBtn);
       actions.appendChild(seg);
       actions.appendChild(scanBtn);
       actions.appendChild(delBtn);
@@ -2055,9 +2275,21 @@
     }
   }
 
+  let activeFmTab = "folders";
+  function selectFmTab(name) {
+    activeFmTab = name;
+    document.querySelectorAll(".fm-tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
+    document.querySelectorAll(".fm-pane").forEach((p) => p.classList.toggle("active", p.dataset.pane === name));
+  }
+  document.querySelectorAll(".fm-tab").forEach((t) => {
+    t.onclick = () => selectFmTab(t.dataset.tab);
+  });
+
   async function openFolderManager() {
+    selectFmTab(activeFmTab);
     el("fm-pattern-status").textContent = "";
     el("fm-picasa-status").textContent = "";
+    await refreshSidebar();
     renderFolderManager();
     const dd = await invoke("get_data_dir").catch(() => "");
     el("fm-datadir-path").textContent = dd;
@@ -2122,7 +2354,7 @@
     el("fm-datadir-path").textContent = "Default (active on next start)";
   };
   let picasaDiscovery = null;
-  let picasaScanMode = "always";
+  let picasaScanMode = "auto";
   const picasaStatus = (msg) => { el("fm-picasa-status").textContent = msg; };
 
   function renderPicasaPanel(d) {
@@ -2223,8 +2455,19 @@
   let editingAlbumId = null;
   let editingAlbumCoverId = null;
 
+  function updateAlbumCoverRow() {
+    const cover =
+      albumPickerPhotos.find((p) => p.id === editingAlbumCoverId) ?? (editingAlbumCoverId == null ? albumPickerPhotos[0] : null);
+    const preview = el("alb-cover-preview");
+    preview.classList.toggle("hidden", !cover);
+    if (cover) preview.src = photoUrl("thumb", cover.id);
+    el("alb-cover-label").textContent =
+      editingAlbumCoverId == null ? "Automatic: newest photo" : cover ? cover.filename : "Selected photo";
+    el("alb-cover-choose").disabled = albumPickerPhotos.length === 0;
+  }
+
   function renderAlbumCoverPicker(photos) {
-    const picker = el("alb-cover-picker");
+    const picker = el("cover-pick-grid");
     picker.innerHTML = "";
     if (!photos.length) {
       const msg = document.createElement("div");
@@ -2245,7 +2488,8 @@
       btn.appendChild(img);
       btn.onclick = () => {
         editingAlbumCoverId = p.id;
-        renderAlbumCoverPicker(photos);
+        closeCoverPicker();
+        updateAlbumCoverRow();
       };
       picker.appendChild(btn);
     }
@@ -2261,16 +2505,22 @@
     el("alb-edit-loc").value = alb.location || "";
     el("alb-edit-desc").value = alb.description || "";
     el("alb-edit-err").textContent = "";
-    el("alb-cover-picker").innerHTML = '<div class="alb-cover-empty">Loading photos...</div>';
+    albumPickerPhotos = [];
+    updateAlbumCoverRow();
     el("album-modal").classList.remove("hidden");
 
     albumPickerPhotos = await invoke("get_photos", {
       filter: { album_id: alb.id, hidden_only: false },
     }).catch(() => []);
-    renderAlbumCoverPicker(albumPickerPhotos);
+    updateAlbumCoverRow();
+  }
+
+  function closeCoverPicker() {
+    el("cover-modal").classList.add("hidden");
   }
 
   function closeAlbumModal() {
+    closeCoverPicker();
     el("album-modal").classList.add("hidden");
     editingAlbumId = null;
     albumPickerPhotos = [];
@@ -2288,8 +2538,16 @@
   });
   el("alb-cover-auto").onclick = () => {
     editingAlbumCoverId = null;
-    renderAlbumCoverPicker(albumPickerPhotos);
+    updateAlbumCoverRow();
   };
+  el("alb-cover-choose").onclick = () => {
+    renderAlbumCoverPicker(albumPickerPhotos);
+    el("cover-modal").classList.remove("hidden");
+  };
+  el("cover-close-x").onclick = closeCoverPicker;
+  el("cover-modal").addEventListener("click", (e) => {
+    if (e.target === el("cover-modal")) closeCoverPicker();
+  });
   el("alb-edit-save").onclick = async () => {
     if (editingAlbumId == null) return;
     const name = el("alb-edit-name").value.trim();
@@ -2476,6 +2734,10 @@
           closeAddModal();
           return;
         }
+        if (!el("cover-modal").classList.contains("hidden")) {
+          closeCoverPicker();
+          return;
+        }
         if (!el("album-modal").classList.contains("hidden")) {
           closeAlbumModal();
           return;
@@ -2563,31 +2825,20 @@
   let lastBatchRefresh = 0;
   let batchRefreshInFlight = false;
   listen("scan-progress", async (event) => {
-    const { phase, current, total, message } = event.payload;
+    lastScanEventAt = Date.now();
+    const { phase } = event.payload;
     const wrap = el("progress-wrap");
-    const fill = el("progress-fill");
-    const text = el("progress-text");
-
-    wrap.classList.remove("hidden");
-    text.textContent = message;
-    el("status-text").textContent = message;
-
-    if (total > 0) {
-      const pct = Math.min(100, Math.round((current / total) * 100));
-      fill.style.width = `${pct}%`;
-    } else {
-      fill.style.width = phase === "done" ? "100%" : "25%";
-    }
+    showProgress(event.payload);
 
     if (phase === "batch" || phase === "import_batch") {
       const now = Date.now();
-      if (!batchRefreshInFlight && now - lastBatchRefresh >= 1500) {
+      if (!batchRefreshInFlight && now - lastBatchRefresh >= 4000) {
         batchRefreshInFlight = true;
         lastBatchRefresh = now;
         try {
           await refreshSidebar();
           if (state.lightboxIndex < 0) {
-            await loadPhotos();
+            await loadPhotos({ quiet: true });
           }
         } finally {
           batchRefreshInFlight = false;
@@ -2600,11 +2851,22 @@
     }
   });
 
+  listen("roots-changed", async () => {
+    showScanStarting("Preparing scan...");
+    await refreshSidebar();
+    await refreshRootStatus();
+  });
+
   // Initial load + automatic background scan for "always" / interrupted "once" roots
   (async () => {
     await refreshSidebar();
     await loadPhotos();
     invoke("auto_scan_on_start").catch(() => {});
+    refreshRootStatus();
+    setInterval(() => {
+      if (document.visibilityState === "visible") refreshRootStatus();
+    }, 30000);
+    window.addEventListener("focus", () => refreshRootStatus());
     setTimeout(() => runUpdateCheck(false), 2500);
   })();
 })();

@@ -35,8 +35,8 @@ Overlays:  E Viewer (full image) ─ F Details drawer (ⓘ) ─ G Dialogs ─ H 
 | **D** | **View Bar** | Bottom strip. Left: status, selection info. Right: the **view-options** offered by the active collection type (see §4). Sort and thumbnail size are universal. | `footer` (`#status-text`, `#btn-group-day`, `#btn-sort`, `#thumb-size`) |
 | **E** | **Viewer** | Full-image view with ←/→, Space, Esc, slideshow, favorite, tags. Opens from a photo tile, scoped to the current gallery order. | `#lightbox` |
 | **F** | **Details drawer** | Opened from the **ⓘ** button in the Viewer (`I`). Properties (EXIF, path, size), caption, tags, edit tools (white balance, save/revert), Show in Explorer. | `#lb-drawer` |
-| **G** | **Dialogs** | Modal: Settings & folder manager, Edit album, Import. | `#folder-modal`, `#album-modal` |
-| **H** | **Notices** | Non-modal: indexing progress, update banner. | `#progress-wrap`, `#update-banner` |
+| **G** | **Dialogs** | Modal: Settings (tabs *Settings*, *Folder Manager*, *Hidden Folders*), Edit album, Import. | `#folder-modal`, `#album-modal` |
+| **H** | **Notices** | Non-modal: indexing progress (spinner, line 1 `Importing x / nn`, line 2 current activity, thin bar along the bottom edge), update banner. | `#progress-wrap`, `#update-banner` |
 
 ## 3. Collections (what B can select)
 
@@ -62,7 +62,7 @@ Each collection type declares which options it offers (`CAPS` in `ui/app.js`); D
 | Collection | Buttons in D | In the **View ▾** drop-up |
 | :-- | :-- | :-- |
 | All photos / Search / Tag / Album / Month | ★ Favorites, Group by day | – |
-| Favorites / Hidden | Group by day | – |
+| Favorites / Hidden photos | Group by day | – |
 | Year | ★ Favorites, Group by day | Show months as cards (default on) |
 | Folder | ★ Favorites, Group by day | Show sub-folders as cards (default on), Include images of sub-folders (default off) |
 | Albums / Folders overview | – (cards only) | – |
@@ -91,7 +91,20 @@ Each collection type declares which options it offers (`CAPS` in `ui/app.js`); D
 - Centre/right: **Search**. Search produces a *Search result* collection shown in C (title: `Search: "…"`); clearing returns to the previous collection.
 - Window controls at the far right (custom title bar).
 
-## 8. Open questions
+## 8. Remote folders (network shares, removable media)
+
+- Each folder in the folder manager has a **Remote** flag. When a folder is added, the OS is asked (Windows: UNC path or network/removable drive; Linux: network filesystem in `/proc/self/mountinfo`) and the flag plus a preset are set: remote → *scan once*, local → *scan always*. *Auto* is the default in the Add dialog; *Scan always* / *Scan once* override it. Toggling the flag switches *always* ↔ *once* the same way.
+- **Local folders:** every scan removes photos and sub-folders that no longer exist. Folders that could not be read during the scan are left untouched.
+- **Remote folders:** a scan first checks that the folder is reachable (with a timeout) and skips it when offline. Photos are only removed while the folder is online and a scan that finds nothing at all is treated as offline. Remote folders are updated on demand (↻) or with *Always*.
+- **Offline display:** the app checks remote folders at start, on window focus and every 30 s. Offline photos keep their thumbnail with a small offline icon, the sidebar shows the icon next to the folder, the footer lists offline folders, and the Viewer shows the thumbnail with an offline banner (editing and *Show in Explorer* disabled).
+
+## 9. Scanning and hiding
+
+- **Pipeline:** folder listing and import run concurrently. Found photos are handed to the importer at the latest every 1.5 s, so the first thumbnails appear while the listing is still running. `nn` in `Importing x / nn` grows as more new or changed photos are discovered. Remote roots are listed by 6 workers in parallel, local roots by one.
+- **Priority:** folder modification times are stored after each complete scan (`folder_state`). Changed and unknown folders are listed first, newest name first, then the unchanged ones. Every folder is still listed; removal of missing photos only happens after the complete walk.
+- **Hide folder:** right-click a folder in the sidebar. The folder and its subfolders disappear from all views; the rule is remembered. Scans do not read hidden folders at all (existing photos stay in the index, nothing there is removed or added); *Unhide* triggers a rescan that picks up whatever changed meanwhile. Rules are listed and removed (*Unhide*) in *Settings → Hidden Folders*, which also opens the view of individually hidden photos (H key).
+
+## 10. Open questions
 
 1. *(decided)* Slideshow, favorites-only and the folder/month options live in D; the Photos | Folders toggle is gone.
 2. *(decided)* **Tags** are a collection in B (a–z, collapsed by default). A tag chip in the Viewer opens that tag's gallery; search also matches tags.

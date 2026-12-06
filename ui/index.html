@@ -37,32 +37,32 @@
     <div id="update-banner" class="update-banner hidden">
       <span id="update-banner-text" class="update-banner-text"></span>
       <div class="update-banner-actions">
-        <button id="btn-update-install" class="btn btn-sm btn-primary">Update &amp; Restart</button>
-        <button id="btn-update-later" class="btn btn-sm">Later</button>
+        <button id="btn-update-install" title="Download the new version and restart Picauri" class="btn btn-sm btn-primary">Update &amp; Restart</button>
+        <button id="btn-update-later" title="Hide this notice for now" class="btn btn-sm">Later</button>
       </div>
     </div>
 
     <div id="progress-wrap" class="progress-wrap hidden">
+      <span id="progress-spinner" class="spinner" aria-hidden="true"></span>
+      <div class="progress-lines">
+        <span id="progress-text" class="progress-text">Preparing...</span>
+        <span id="progress-detail" class="progress-detail"></span>
+      </div>
       <div class="progress-track">
         <div id="progress-fill" class="progress-fill"></div>
       </div>
-      <span id="progress-text" class="progress-text">Preparing...</span>
     </div>
 
     <div class="workspace">
       <aside class="sidebar">
         <div class="nav-section">
-          <button id="nav-all" class="nav-item active">
+          <button id="nav-all" title="Show all photos" class="nav-item active">
             <span>All Photos</span>
             <span id="count-all" class="count">0</span>
           </button>
-          <button id="nav-favs" class="nav-item">
+          <button id="nav-favs" title="Show favorite photos" class="nav-item">
             <span>★ Favorites</span>
             <span id="count-favs" class="count">0</span>
-          </button>
-          <button id="nav-hidden" class="nav-item hidden">
-            <span>Hidden</span>
-            <span id="count-hidden" class="count">0</span>
           </button>
         </div>
 
@@ -121,7 +121,7 @@
         <div id="empty-state" class="empty-state hidden">
           <p class="empty-title">No photos indexed yet</p>
           <p class="empty-sub">Select a photo folder (for example with year/month subfolders) to scan read-only.</p>
-          <button id="btn-empty-pick" class="btn btn-primary">Select Photo Folder</button>
+          <button id="btn-empty-pick" title="Choose a photo folder to add to the library" class="btn btn-primary">Select Photo Folder</button>
         </div>
 
         <div id="empty-view" class="empty-state empty-view hidden">
@@ -136,6 +136,7 @@
     <footer class="statusbar">
       <div class="status-left">
         <span id="status-text" class="status-text">Ready</span>
+        <span id="offline-note" class="offline-note hidden"></span>
         <button id="btn-clear-sel" class="status-btn hidden" title="Clear selection (Esc)">Clear selection</button>
       </div>
       <div class="status-controls">
@@ -163,49 +164,72 @@
   <div id="folder-modal" class="modal-backdrop hidden">
     <div class="modal-card">
       <div class="modal-head">
-        <span>Settings &amp; Folder Manager</span>
+        <span>Settings</span>
         <button id="fm-close-x" class="lb-editor-close" title="Close">✕</button>
       </div>
-      <div class="modal-sub">
-        <strong>Always</strong> scans at startup &amp; Rescan · <strong>Once</strong> resumes interrupted scans · <strong>Off</strong> pauses the folder · <strong>Library</strong> sets the target for Import.
+      <div class="fm-tabs" role="tablist">
+        <button class="fm-tab" data-tab="settings" role="tab" title="Import pattern, database folder, updates">Settings</button>
+        <button class="fm-tab" data-tab="folders" role="tab" title="Photo folders and how they are scanned">Folder Manager</button>
+        <button class="fm-tab" data-tab="hidden" role="tab" title="Folders and photos hidden from all views">Hidden Folders</button>
       </div>
-      <div id="fm-list" class="fm-list"></div>
-      <div class="fm-datadir">
-        <div class="fm-datadir-info">
-          <span class="fm-datadir-label">Import subfolder pattern (tokens: {yyyy}, {yy}, {MM}, {dd}):</span>
-          <span id="fm-pattern-status" class="fm-datadir-sub"></span>
+      <div class="fm-body">
+        <div class="fm-pane" data-pane="settings">
+          <div class="fm-datadir">
+            <div class="fm-datadir-info">
+              <span class="fm-datadir-label">Import subfolder pattern (tokens: {yyyy}, {yy}, {MM}, {dd}):</span>
+              <span id="fm-pattern-status" class="fm-datadir-sub"></span>
+            </div>
+            <div class="fm-actions">
+              <input id="fm-import-pattern" class="fm-pattern-input" type="text" placeholder="{yyyy}/{yyyy}-{MM}" />
+            </div>
+          </div>
+          <div class="fm-datadir">
+            <div class="fm-datadir-info">
+              <span class="fm-datadir-label">Database folder (index library.db &amp; thumbnails):</span>
+              <span id="fm-datadir-path" class="fm-datadir-path"></span>
+            </div>
+            <div class="fm-actions">
+              <button id="fm-datadir-pick" title="Move the database and thumbnail folder (e.g. to a shared drive)" class="btn btn-sm">Change...</button>
+              <button id="fm-datadir-reset" class="btn btn-sm" title="Reset to default folder">Default</button>
+            </div>
+          </div>
+          <div class="fm-datadir">
+            <div class="fm-datadir-info">
+              <span class="fm-datadir-label">Updates (GitHub Releases):</span>
+              <span id="fm-update-status" class="fm-datadir-sub"></span>
+            </div>
+            <div class="fm-actions">
+              <button id="fm-update-check" title="Look for a newer release on GitHub" class="btn btn-sm">Check for Updates</button>
+              <button id="fm-update-install" title="Download the new version and restart Picauri" class="btn btn-sm btn-primary hidden">Update &amp; Restart</button>
+            </div>
+          </div>
         </div>
-        <div class="fm-actions">
-          <input id="fm-import-pattern" class="fm-pattern-input" type="text" placeholder="{yyyy}/{yyyy}-{MM}" />
+        <div class="fm-pane" data-pane="folders">
+          <div class="modal-sub">
+            <strong>Always</strong> scans at startup &amp; Rescan · <strong>Once</strong> resumes interrupted scans · <strong>Off</strong> pauses the folder · <strong>Library</strong> sets the target for Import.
+          </div>
+          <div id="fm-list" class="fm-list"></div>
         </div>
-      </div>
-      <div class="fm-datadir">
-        <div class="fm-datadir-info">
-          <span class="fm-datadir-label">Database folder (index library.db &amp; thumbnails):</span>
-          <span id="fm-datadir-path" class="fm-datadir-path"></span>
-        </div>
-        <div class="fm-actions">
-          <button id="fm-datadir-pick" class="btn btn-sm">Change...</button>
-          <button id="fm-datadir-reset" class="btn btn-sm" title="Reset to default folder">Default</button>
-        </div>
-      </div>
-      <div class="fm-datadir">
-        <div class="fm-datadir-info">
-          <span class="fm-datadir-label">Updates (GitHub Releases):</span>
-          <span id="fm-update-status" class="fm-datadir-sub"></span>
-        </div>
-        <div class="fm-actions">
-          <button id="fm-update-check" class="btn btn-sm">Check for Updates</button>
-          <button id="fm-update-install" class="btn btn-sm btn-primary hidden">Update &amp; Restart</button>
+        <div class="fm-pane" data-pane="hidden">
+          <div class="fm-datadir fm-hidden">
+            <div class="fm-datadir-info">
+              <span class="fm-datadir-label">Hidden folders:</span>
+              <span id="fm-hidden-status" class="fm-datadir-sub"></span>
+            </div>
+            <div class="fm-actions">
+              <button id="fm-hidden-show" class="btn btn-sm" title="Show single photos you hid with H or the context menu">Show hidden photos</button>
+            </div>
+          </div>
+          <div id="fm-hidden-list" class="fm-hidden-list"></div>
         </div>
       </div>
       <div class="modal-foot">
         <div class="fm-actions">
           <button id="fm-add" class="btn btn-primary" title="Add content">+ Add...</button>
-          <button id="btn-rescan" class="btn">Rescan all</button>
-          <button id="fm-about" class="btn">About</button>
+          <button id="btn-rescan" title="Rescan all folders set to Always (and resume interrupted Once scans)" class="btn">Rescan all</button>
+          <button id="fm-about" title="About Picauri" class="btn">About</button>
         </div>
-        <button id="fm-close" class="btn">Close</button>
+        <button id="fm-close" title="Close settings" class="btn">Close</button>
       </div>
     </div>
   </div>
@@ -237,7 +261,7 @@
       </div>
       <div class="modal-foot">
         <span></span>
-        <button id="about-close" class="btn">Close</button>
+        <button id="about-close" title="Close" class="btn">Close</button>
       </div>
     </div>
   </div>
@@ -255,10 +279,11 @@
           <div class="add-option-desc">The folder stays where it is and is only read. It is scanned now and shown as a folder collection.</div>
           <div class="add-option-row">
             <div id="add-scan-seg" class="seg-group">
-              <button class="seg-btn active" type="button" data-mode="always" title="Rescan at every start and on Rescan">Scan always</button>
+              <button class="seg-btn active" type="button" data-mode="auto" title="Local folders: scan always. Network or removable folders: scan once and mark as remote.">Auto</button>
+              <button class="seg-btn" type="button" data-mode="always" title="Rescan at every start and on Rescan">Scan always</button>
               <button class="seg-btn" type="button" data-mode="once" title="Scan once; only resumes if interrupted">Scan once</button>
             </div>
-            <button id="add-folder-go" class="btn btn-primary">Choose folder...</button>
+            <button id="add-folder-go" title="Choose the folder to add and start scanning" class="btn btn-primary">Choose folder...</button>
           </div>
         </section>
         <section class="add-option">
@@ -266,7 +291,7 @@
           <div class="add-option-desc">Copies new photos from a folder (phone, SD card) into your main photo library. Duplicates are skipped.</div>
           <div class="add-option-row">
             <span id="add-import-hint" class="fm-datadir-sub"></span>
-            <button id="add-import-go" class="btn btn-primary">Choose folder to import...</button>
+            <button id="add-import-go" title="Choose a folder to copy photos from into the main library" class="btn btn-primary">Choose folder to import...</button>
           </div>
         </section>
         <details class="add-more">
@@ -276,19 +301,20 @@
             <div class="add-option-desc">One-time import of albums, favorites (stars), captions and tags from a Picasa2 / db3 folder. Photo folders found in the database can be added to the library first.</div>
             <div class="add-option-row">
               <span id="fm-picasa-status" class="fm-datadir-sub"></span>
-              <button id="fm-picasa-import" class="btn btn-sm">Import Picasa DB...</button>
+              <button id="fm-picasa-import" title="Choose a Picasa 3 database folder (Picasa2 / db3)" class="btn btn-sm">Import Picasa DB...</button>
             </div>
             <div id="picasa-panel" class="picasa-panel hidden">
               <div id="picasa-summary" class="add-option-desc"></div>
               <div id="picasa-folder-list" class="picasa-folder-list"></div>
               <div class="add-option-row">
                 <div id="picasa-scan-seg" class="seg-group">
-                  <button class="seg-btn active" type="button" data-mode="always">Scan always</button>
-                  <button class="seg-btn" type="button" data-mode="once">Scan once</button>
+                  <button class="seg-btn active" type="button" data-mode="auto" title="Local folders: scan always. Network or removable folders: scan once and mark as remote.">Auto</button>
+                  <button class="seg-btn" type="button" data-mode="always" title="Rescan at every start and on Rescan">Scan always</button>
+                  <button class="seg-btn" type="button" data-mode="once" title="Scan once; only resumes if interrupted">Scan once</button>
                 </div>
                 <div class="fm-actions">
-                  <button id="picasa-meta-only" class="btn btn-sm">Metadata only</button>
-                  <button id="picasa-go" class="btn btn-sm btn-primary">Add selected &amp; import</button>
+                  <button id="picasa-meta-only" title="Import albums, stars, captions and tags for photos already in the library" class="btn btn-sm">Metadata only</button>
+                  <button id="picasa-go" title="Add the selected folders, scan them, then import the Picasa data" class="btn btn-sm btn-primary">Add selected &amp; import</button>
                 </div>
               </div>
             </div>
@@ -325,18 +351,22 @@
           <textarea id="alb-edit-desc" class="lb-caption-input" rows="2" placeholder="Album description..."></textarea>
         </div>
         <div class="alb-edit-row">
-          <div class="alb-cover-head">
-            <span class="alb-edit-label">Cover image</span>
-            <button id="alb-cover-auto" class="btn btn-sm" type="button">Auto (latest)</button>
+          <span class="alb-edit-label">Cover image</span>
+          <div class="alb-cover-row">
+            <img id="alb-cover-preview" class="alb-cover-preview hidden" alt="" />
+            <span id="alb-cover-label" class="alb-cover-label"></span>
+            <div class="fm-actions">
+              <button id="alb-cover-choose" title="Pick one of the album's photos as cover" class="btn btn-sm" type="button">Select cover image...</button>
+              <button id="alb-cover-auto" title="Use the newest photo as album cover" class="btn btn-sm" type="button">Auto (latest)</button>
+            </div>
           </div>
-          <div id="alb-cover-picker" class="alb-cover-picker"></div>
         </div>
       </div>
       <div class="modal-foot">
         <span id="alb-edit-err" class="fm-datadir-sub"></span>
         <div class="fm-actions">
-          <button id="alb-edit-cancel" class="btn">Cancel</button>
-          <button id="alb-edit-save" class="btn btn-primary">Save</button>
+          <button id="alb-edit-cancel" title="Discard changes" class="btn">Cancel</button>
+          <button id="alb-edit-save" title="Save album details" class="btn btn-primary">Save</button>
         </div>
       </div>
     </div>
@@ -348,8 +378,9 @@
       <div class="lb-stage-wrap">
         <button id="lb-close" class="lb-icon lb-close" title="Close (Esc)">✕</button>
         <button id="lb-prev" class="lb-icon lb-nav lb-prev" title="Previous (←)">‹</button>
-        <div class="lb-stage">
+        <div id="lb-stage" class="lb-stage">
           <div id="lb-spinner" class="lb-spinner hidden" aria-hidden="true"></div>
+          <div id="lb-offline" class="lb-offline hidden"></div>
           <img id="lb-img" alt="" crossorigin="anonymous" />
         </div>
         <button id="lb-next" class="lb-icon lb-nav lb-next" title="Next (→)">›</button>
@@ -417,8 +448,19 @@
           </svg>
         </button>
         <span id="lb-index" class="lb-index"></span>
-        <button id="lb-play" class="btn btn-sm">▶ Slideshow</button>
+        <button id="lb-play" title="Start or pause the slideshow" class="btn btn-sm">▶ Slideshow</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Select Cover Image Modal -->
+  <div id="cover-modal" class="modal-backdrop hidden">
+    <div class="modal-card cover-modal-card">
+      <div class="modal-head">
+        <span>Select cover image</span>
+        <button id="cover-close-x" class="lb-editor-close" title="Close">✕</button>
+      </div>
+      <div id="cover-pick-grid" class="cover-pick-grid"></div>
     </div>
   </div>
 
