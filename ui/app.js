@@ -1218,6 +1218,19 @@
     }
   }
 
+  // A thumbnail that fails to load is rebuilt in the background; the card reloads when it is ready.
+  const thumbRequests = new Set();
+  let thumbRequestTimer = null;
+  function requestThumb(id) {
+    thumbRequests.add(id);
+    clearTimeout(thumbRequestTimer);
+    thumbRequestTimer = setTimeout(() => {
+      const ids = Array.from(thumbRequests);
+      thumbRequests.clear();
+      invoke("ensure_thumbs", { photoIds: ids }).catch(() => {});
+    }, 300);
+  }
+
   function createPhotoCard(p, idx, isSearching) {
     const card = document.createElement("div");
     const isSel = state.selectedIds.has(p.id);
@@ -1233,6 +1246,7 @@
     img.crossOrigin = "anonymous";
     img.src = photoUrl("thumb", p.id);
     img.alt = p.filename;
+    img.addEventListener("error", () => requestThumb(p.id), { once: true });
     const wbFilter = ensureWbFilter(p.id, p.wb_r ?? 1, p.wb_g ?? 1, p.wb_b ?? 1);
     if (wbFilter) img.style.filter = wbFilter;
 
@@ -1501,12 +1515,18 @@
   }
 
   function closeLightbox() {
-    stopSlideshowTimer();
-    setPipetteMode(false);
-    el("lb-drawer").classList.add("hidden");
-    el("lb-drawer-toggle").classList.remove("is-active");
+    // Hide first: closing must work even if a cleanup step below fails.
     el("lightbox").classList.add("hidden");
     state.lightboxIndex = -1;
+    try {
+      cancelLightboxLoad();
+      stopSlideshowTimer();
+      setPipetteMode(false);
+      el("lb-drawer").classList.add("hidden");
+      el("lb-drawer-toggle").classList.remove("is-active");
+    } catch (err) {
+      console.error("closeLightbox cleanup failed", err);
+    }
   }
 
   function formatBytes(bytes) {
@@ -1659,34 +1679,75 @@
     }
   }
 
+  // The original is fetched (and can be aborted) while the thumbnail is already on screen, so a slow share
+  // never leaves a black page and closing or paging away cancels the load.
   let lbSpinTimer = null;
+  let lbLoadSeq = 0;
+  let lbAbort = null;
+  let lbObjectUrl = null;
+
+  function setLightboxLoading(visible, text = "Loading...", failed = false) {
+    el("lb-loading").classList.toggle("hidden", !visible);
+    el("lb-loading").classList.toggle("is-failed", failed);
+    el("lb-loading-text").textContent = text;
+  }
+
+  function cancelLightboxLoad() {
+    lbLoadSeq++;
+    clearTimeout(lbSpinTimer);
+    lbAbort?.abort();
+    lbAbort = null;
+    setLightboxLoading(false);
+  }
+
+  function loadLightboxOriginal(photoId) {
+    cancelLightboxLoad();
+    const seq = lbLoadSeq;
+    const lbImg = el("lb-img");
+    lbImg.src = photoUrl("thumb", photoId);
+    lbImg.classList.add("is-placeholder");
+    lbSpinTimer = setTimeout(() => setLightboxLoading(true, "Loading original..."), 150);
+    const controller = new AbortController();
+    lbAbort = controller;
+    fetch(photoUrl("full", photoId), { signal: controller.signal })
+      .then((r) => {
+        if (!r.ok) throw new Error("not available");
+        return r.blob();
+      })
+      .then((blob) => {
+        if (seq !== lbLoadSeq) return;
+        const url = URL.createObjectURL(blob);
+        if (lbObjectUrl) URL.revokeObjectURL(lbObjectUrl);
+        lbObjectUrl = url;
+        lbImg.src = url;
+        lbImg.classList.remove("is-placeholder");
+        clearTimeout(lbSpinTimer);
+        setLightboxLoading(false);
+      })
+      .catch(() => {
+        if (seq !== lbLoadSeq) return;
+        clearTimeout(lbSpinTimer);
+        setLightboxLoading(true, "Original could not be loaded - showing thumbnail", true);
+      });
+  }
+
   function renderLightboxPhoto() {
     const p = state.photos[state.lightboxIndex];
     if (!p) return;
 
     const lbImg = el("lb-img");
-    const lbSpin = el("lb-spinner");
-    clearTimeout(lbSpinTimer);
-    lbSpin.classList.add("hidden");
-    lbSpinTimer = setTimeout(() => lbSpin.classList.remove("hidden"), 100);
-    lbImg.onload = () => {
-      clearTimeout(lbSpinTimer);
-      lbSpin.classList.add("hidden");
-    };
-    lbImg.onerror = () => {
-      clearTimeout(lbSpinTimer);
-      lbSpin.classList.add("hidden");
-    };
     const offline = rootOffline(p.root_id);
     el("lb-stage").classList.toggle("is-offline", offline);
     el("lb-offline").classList.toggle("hidden", !offline);
     el("lb-offline").innerHTML = offline ? `${OFFLINE_SVG} Offline: showing thumbnail, original not available` : "";
     el("lb-reveal").disabled = offline;
     el("wb-save").disabled = offline;
-    lbImg.src = photoUrl(offline ? "thumb" : "full", p.id);
-    if (lbImg.complete) {
-      clearTimeout(lbSpinTimer);
-      lbSpin.classList.add("hidden");
+    if (offline) {
+      cancelLightboxLoad();
+      lbImg.classList.remove("is-placeholder");
+      lbImg.src = photoUrl("thumb", p.id);
+    } else {
+      loadLightboxOriginal(p.id);
     }
     const r = p.wb_r ?? 1;
     const g = p.wb_g ?? 1;
@@ -2848,6 +2909,14 @@
       await refreshSidebar();
       await loadPhotos();
       setTimeout(() => wrap.classList.add("hidden"), 2500);
+    }
+  });
+
+  listen("thumbs-ready", (event) => {
+    for (const id of event.payload) {
+      const img = document.querySelector(`.photo-card[data-photo-id="${id}"] img`);
+      state.photoCacheBust.set(id, Date.now());
+      if (img) img.src = photoUrl("thumb", id);
     }
   });
 

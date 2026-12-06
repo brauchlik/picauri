@@ -387,6 +387,25 @@ pub fn rebuild_thumb_for_path(path: &Path, thumb_path: &Path) -> bool {
     false
 }
 
+/// Builds a missing thumbnail for an already indexed photo. Returns the (oriented) pixel size on success.
+/// Written via a temp file so the gallery never reads a half-written thumbnail while a scan writes the same id.
+pub fn repair_thumb(path: &Path, thumb_path: &Path) -> Option<(i64, i64)> {
+    let info = read_exif_info(path);
+    let (raw_w, raw_h) = image::image_dimensions(path).unwrap_or((0, 0));
+    let bytes = build_thumbnail_bytes(path, info.orientation, info.embedded_thumb)?;
+    let tmp = thumb_path.with_extension("tmp");
+    fs::write(&tmp, bytes).ok()?;
+    if fs::rename(&tmp, thumb_path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    Some(if (5..=8).contains(&info.orientation) {
+        (raw_h as i64, raw_w as i64)
+    } else {
+        (raw_w as i64, raw_h as i64)
+    })
+}
+
 pub fn write_thumb_from_rgb(rgb: &image::RgbImage, thumb_path: &Path) -> bool {
     let (w, h) = rgb.dimensions();
     let dyn_img = image::DynamicImage::ImageRgb8(rgb.clone());
@@ -1493,6 +1512,21 @@ mod tests {
         db::remove_root(&conn, id, &thumbs_dir).unwrap();
         assert!(db::get_folder_mtimes(&conn, id).unwrap().is_empty());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn repair_thumb_builds_the_missing_thumbnail_and_reports_the_size() {
+        let dir = std::env::temp_dir().join("picauri_repair_thumb_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::from_pixel(40, 20, image::Rgb([9, 9, 9])).save(dir.join("a.jpg")).unwrap();
+        let thumb = dir.join("7.jpg");
+
+        assert_eq!(repair_thumb(&dir.join("a.jpg"), &thumb), Some((40, 20)));
+        assert!(thumb.exists());
+        assert!(!dir.join("7.tmp").exists());
+        assert_eq!(repair_thumb(&dir.join("missing.jpg"), &dir.join("8.jpg")), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

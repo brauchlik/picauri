@@ -1098,6 +1098,37 @@ pub fn get_photo_db_meta(conn: &Connection, id: i64) -> Result<Option<PhotoDbMet
     }
 }
 
+pub struct PhotoLocation {
+    pub full_path: String,
+    pub root_id: i64,
+    pub root_path: String,
+    pub remote: bool,
+}
+
+pub fn get_photo_location(conn: &Connection, id: i64) -> Result<Option<PhotoLocation>> {
+    let mut stmt = conn.prepare(
+        "SELECT p.full_path, r.id, r.path, r.is_remote FROM photos p JOIN roots r ON r.id = p.root_id WHERE p.id = ?1",
+    )?;
+    let mut rows = stmt.query(params![id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(PhotoLocation {
+            full_path: row.get(0)?,
+            root_id: row.get(1)?,
+            root_path: row.get(2)?,
+            remote: row.get::<_, i64>(3)? != 0,
+        })),
+        None => Ok(None),
+    }
+}
+
+pub fn set_photo_size_if_unknown(conn: &Connection, id: i64, width: i64, height: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE photos SET width = ?2, height = ?3 WHERE id = ?1 AND width = 0",
+        params![id, width, height],
+    )?;
+    Ok(())
+}
+
 pub fn get_photo_full_path(conn: &Connection, id: i64) -> Result<Option<String>> {
     let mut stmt = conn.prepare("SELECT full_path FROM photos WHERE id = ?1")?;
     let mut rows = stmt.query(params![id])?;

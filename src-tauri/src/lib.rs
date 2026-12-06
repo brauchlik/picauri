@@ -5,11 +5,12 @@ mod storage;
 mod window_state;
 
 use db::{PhotoFilter, PhotoItem, SidebarTree};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::http::{header, Response, StatusCode};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -19,6 +20,92 @@ struct AppState {
     db_path: PathBuf,
     thumbs_dir: PathBuf,
     scanning: Arc<AtomicBool>,
+    thumb_repair: Arc<ThumbRepair>,
+}
+
+/// Photos the gallery asked a thumbnail for. `attempted` keeps unreadable files from being retried in a loop.
+#[derive(Default)]
+struct ThumbRepair {
+    queue: Mutex<VecDeque<i64>>,
+    attempted: Mutex<HashSet<i64>>,
+    running: AtomicBool,
+}
+
+fn run_thumb_repair(app: AppHandle, db_path: PathBuf, thumbs_dir: PathBuf, repair: Arc<ThumbRepair>, scanning: Arc<AtomicBool>) {
+    let mut online: HashMap<i64, (bool, Instant)> = HashMap::new();
+    let mut done: Vec<i64> = Vec::new();
+    let mut last_emit = Instant::now();
+    let emit = |done: &mut Vec<i64>| {
+        if !done.is_empty() {
+            let _ = app.emit("thumbs-ready", std::mem::take(done));
+        }
+    };
+    loop {
+        let next = repair.queue.lock().ok().and_then(|mut q| q.pop_front());
+        let Some(id) = next else {
+            emit(&mut done);
+            repair.running.store(false, Ordering::SeqCst);
+            let idle = repair.queue.lock().map(|q| q.is_empty()).unwrap_or(true);
+            if idle || repair.running.swap(true, Ordering::SeqCst) {
+                break;
+            }
+            continue;
+        };
+        let Ok(conn) = db::init_db(&db_path) else {
+            continue;
+        };
+        let Ok(Some(loc)) = db::get_photo_location(&conn, id) else {
+            continue;
+        };
+        if loc.remote {
+            let entry = online.get(&loc.root_id).copied();
+            let is_online = match entry {
+                Some((v, at)) if at.elapsed() < Duration::from_secs(30) => v,
+                _ => {
+                    let v = storage::probe_online(&loc.root_path);
+                    online.insert(loc.root_id, (v, Instant::now()));
+                    v
+                }
+            };
+            if !is_online {
+                continue;
+            }
+        }
+        if let Ok(mut attempted) = repair.attempted.lock() {
+            attempted.insert(id);
+        }
+        let thumb_path = thumbs_dir.join(format!("{id}.jpg"));
+        if thumb_path.exists() {
+            done.push(id);
+        } else if let Some((w, h)) = indexer::repair_thumb(Path::new(&loc.full_path), &thumb_path) {
+            let _ = db::set_photo_size_if_unknown(&conn, id, w, h);
+            done.push(id);
+        }
+        if last_emit.elapsed() >= Duration::from_millis(500) {
+            emit(&mut done);
+            last_emit = Instant::now();
+        }
+        if scanning.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+#[tauri::command(async)]
+fn ensure_thumbs(app: AppHandle, state: State<AppState>, photo_ids: Vec<i64>) {
+    let repair = state.thumb_repair.clone();
+    if let (Ok(mut queue), Ok(attempted)) = (repair.queue.lock(), repair.attempted.lock()) {
+        for id in photo_ids {
+            if !attempted.contains(&id) && !queue.contains(&id) {
+                queue.push_back(id);
+            }
+        }
+    }
+    if repair.running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let (db_path, thumbs_dir, scanning) = (state.db_path.clone(), state.thumbs_dir.clone(), state.scanning.clone());
+    std::thread::spawn(move || run_thumb_repair(app, db_path, thumbs_dir, repair, scanning));
 }
 
 fn pointer_file_path(default_dir: &Path) -> PathBuf {
@@ -98,7 +185,7 @@ fn spawn_scan(app: AppHandle, db_path: PathBuf, thumbs_dir: PathBuf, scanning: A
     true
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn pick_and_scan_folder(app: AppHandle, state: State<AppState>, scan_mode: Option<String>) -> Result<Option<String>, String> {
     let db_path = state.db_path.clone();
     let thumbs_dir = state.thumbs_dir.clone();
@@ -167,7 +254,7 @@ fn spawn_auto_roots_scan(
     true
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rescan_all(app: AppHandle, state: State<AppState>) -> Result<bool, String> {
     Ok(spawn_auto_roots_scan(
         app,
@@ -178,7 +265,7 @@ fn rescan_all(app: AppHandle, state: State<AppState>) -> Result<bool, String> {
     ))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn auto_scan_on_start(app: AppHandle, state: State<AppState>) -> Result<(), String> {
     spawn_auto_roots_scan(
         app,
@@ -190,13 +277,13 @@ fn auto_scan_on_start(app: AppHandle, state: State<AppState>) -> Result<(), Stri
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_root_scan_mode(state: State<AppState>, root_id: i64, scan_mode: String) -> Result<(), String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::set_root_scan_mode(&conn, root_id, &scan_mode).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_root_remote(state: State<AppState>, root_id: i64, remote: bool) -> Result<(), String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::set_root_remote(&conn, root_id, remote).map_err(|e| e.to_string())?;
@@ -220,7 +307,7 @@ struct RootStatus {
     online: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 async fn check_roots(state: State<'_, AppState>) -> Result<Vec<RootStatus>, String> {
     let db_path = state.db_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -242,13 +329,13 @@ async fn check_roots(state: State<'_, AppState>) -> Result<Vec<RootStatus>, Stri
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_root(state: State<AppState>, root_id: i64) -> Result<(), String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::remove_root(&conn, root_id, &state.thumbs_dir).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn scan_single_root(app: AppHandle, state: State<AppState>, root_id: i64) -> Result<bool, String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     let roots = db::get_roots(&conn).map_err(|e| e.to_string())?;
@@ -265,7 +352,7 @@ fn scan_single_root(app: AppHandle, state: State<AppState>, root_id: i64) -> Res
     ))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_main_root(state: State<AppState>, root_id: i64) -> Result<(), String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     let roots = db::get_roots(&conn).map_err(|e| e.to_string())?;
@@ -275,7 +362,7 @@ fn set_main_root(state: State<AppState>, root_id: i64) -> Result<(), String> {
     db::set_setting(&conn, "main_root_id", &root_id.to_string()).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_import_pattern(state: State<AppState>, pattern: String) -> Result<String, String> {
     let clean = pattern.trim();
     let final_pat = if clean.is_empty() {
@@ -288,7 +375,7 @@ fn set_import_pattern(state: State<AppState>, pattern: String) -> Result<String,
     Ok(final_pat)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_from_folder(app: AppHandle, state: State<AppState>) -> Result<(), String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     let settings = db::get_app_settings(&conn).map_err(|e| e.to_string())?;
@@ -382,7 +469,7 @@ fn import_from_folder(app: AppHandle, state: State<AppState>) -> Result<(), Stri
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 async fn get_sidebar_tree(state: State<'_, AppState>) -> Result<SidebarTree, String> {
     let db_path = state.db_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -393,7 +480,7 @@ async fn get_sidebar_tree(state: State<'_, AppState>) -> Result<SidebarTree, Str
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 async fn get_photos(state: State<'_, AppState>, filter: PhotoFilter) -> Result<Vec<PhotoItem>, String> {
     let db_path = state.db_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -404,25 +491,25 @@ async fn get_photos(state: State<'_, AppState>, filter: PhotoFilter) -> Result<V
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn toggle_favorite(state: State<AppState>, photo_id: i64) -> Result<bool, String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::toggle_favorite(&conn, photo_id).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn add_photo_tag(state: State<AppState>, photo_id: i64, tag_name: String) -> Result<Vec<String>, String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::add_photo_tag(&conn, photo_id, &tag_name).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_photo_tag(state: State<AppState>, photo_id: i64, tag_name: String) -> Result<Vec<String>, String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::remove_photo_tag(&conn, photo_id, &tag_name).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_white_balance(
     state: State<AppState>,
     photo_id: i64,
@@ -434,19 +521,19 @@ fn set_white_balance(
     db::set_white_balance(&conn, photo_id, wb_r, wb_g, wb_b).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_photo_caption(state: State<AppState>, photo_id: i64, caption: String) -> Result<(), String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::set_photo_caption(&conn, photo_id, &caption).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_photos_hidden(state: State<AppState>, photo_ids: Vec<i64>, hidden: bool) -> Result<usize, String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::set_photos_hidden(&conn, &photo_ids, hidden).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_folder_hidden(app: AppHandle, state: State<AppState>, folder_rel: String, hidden: bool) -> Result<usize, String> {
     let mut conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     let changed = db::set_folder_hidden(&mut conn, &folder_rel, hidden).map_err(|e| e.to_string())?;
@@ -456,7 +543,7 @@ fn set_folder_hidden(app: AppHandle, state: State<AppState>, folder_rel: String,
     Ok(changed)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_hidden_folders(state: State<AppState>) -> Result<Vec<db::HiddenFolder>, String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::list_hidden_folders(&conn).map_err(|e| e.to_string())
@@ -513,7 +600,7 @@ fn restore_original_sync(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 async fn save_photo_edits(
     state: State<'_, AppState>,
     photo_id: i64,
@@ -609,7 +696,7 @@ async fn save_photo_edits(
     .map_err(|e| format!("Save task failed: {e}"))?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 async fn revert_photo_edits(state: State<'_, AppState>, photo_id: i64) -> Result<(), String> {
     let db_path = state.db_path.clone();
     let thumbs_dir = state.thumbs_dir.clone();
@@ -618,12 +705,12 @@ async fn revert_photo_edits(state: State<'_, AppState>, photo_id: i64) -> Result
         .map_err(|e| format!("Revert task failed: {e}"))?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_project_page(path: Option<String>) -> Result<(), String> {
     let suffix = path.unwrap_or_default();
     if suffix.contains(|c: char| !(c.is_ascii_alphanumeric() || "/-._".contains(c))) {
@@ -637,12 +724,12 @@ fn open_project_page(path: Option<String>) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_data_dir(state: State<AppState>) -> String {
     state.data_dir.to_string_lossy().to_string()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn pick_data_dir(app: AppHandle, state: State<AppState>) -> Result<Option<String>, String> {
     let mut builder = app.dialog().file().set_title("Select shared database folder");
     if let Some(win) = app.get_webview_window("main") {
@@ -665,7 +752,7 @@ fn pick_data_dir(app: AppHandle, state: State<AppState>) -> Result<Option<String
     Ok(Some(chosen_str))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn reset_data_dir(app: AppHandle) -> Result<(), String> {
     let default_dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
     let ptr = pointer_file_path(&default_dir);
@@ -675,13 +762,13 @@ fn reset_data_dir(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_album(state: State<AppState>, name: String) -> Result<db::AlbumCount, String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::create_album(&conn, &name).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn update_album_meta(
     state: State<AppState>,
     album_id: i64,
@@ -695,7 +782,7 @@ fn update_album_meta(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_album_cover(
     state: State<AppState>,
     album_id: i64,
@@ -705,19 +792,19 @@ fn set_album_cover(
     db::set_album_cover(&conn, album_id, photo_id).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_album(state: State<AppState>, album_id: i64) -> Result<(), String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::delete_album(&conn, album_id).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn add_photos_to_album(state: State<AppState>, album_id: i64, photo_ids: Vec<i64>) -> Result<usize, String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::add_photos_to_album(&conn, album_id, &photo_ids).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_photos_from_album(state: State<AppState>, album_id: i64, photo_ids: Vec<i64>) -> Result<usize, String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::remove_photos_from_album(&conn, album_id, &photo_ids).map_err(|e| e.to_string())
@@ -730,7 +817,7 @@ struct PhotoProperties {
     exif: indexer::ExifDetails,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_photo_properties(state: State<AppState>, photo_id: i64) -> Result<PhotoProperties, String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     let Some(meta) = db::get_photo_db_meta(&conn, photo_id).map_err(|e| e.to_string())? else {
@@ -781,7 +868,7 @@ struct PicasaImportDone {
     error: Option<String>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 async fn picasa_pick_and_discover(app: AppHandle, state: State<'_, AppState>) -> Result<Option<picasa::PicasaDiscovery>, String> {
     let mut builder = app
         .dialog()
@@ -816,7 +903,7 @@ async fn picasa_pick_and_discover(app: AppHandle, state: State<'_, AppState>) ->
     .map_err(|e| format!("Picasa scan failed: {e}"))?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn picasa_run_import(
     app: AppHandle,
     state: State<AppState>,
@@ -868,7 +955,7 @@ fn picasa_run_import(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 async fn check_for_update() -> Result<UpdateInfo, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let current = env!("CARGO_PKG_VERSION").to_string();
@@ -940,7 +1027,7 @@ async fn check_for_update() -> Result<UpdateInfo, String> {
     .map_err(|e| format!("Update check failed: {e}"))?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 async fn install_update(app: AppHandle, download_url: String) -> Result<(), String> {
     let allowed = download_url.starts_with("https://github.com/brauchlik/picauri/")
         || download_url.starts_with("https://objects.githubusercontent.com/");
@@ -1022,7 +1109,7 @@ async fn install_update(app: AppHandle, download_url: String) -> Result<(), Stri
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn reveal_in_explorer(state: State<AppState>, photo_id: i64) -> Result<(), String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     let Some(full_path) = db::get_photo_full_path(&conn, photo_id).map_err(|e| e.to_string())? else {
@@ -1051,6 +1138,40 @@ fn mime_for_path(path: &str) -> &'static str {
     }
 }
 
+fn photo_response(state: &AppState, path: &str) -> Response<Vec<u8>> {
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if parts.len() == 2 {
+        if let Ok(id) = parts[1].parse::<i64>() {
+            if parts[0] == "thumb" {
+                if let Ok(bytes) = fs::read(state.thumbs_dir.join(format!("{}.jpg", id))) {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "image/jpeg")
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .header(header::CACHE_CONTROL, "max-age=86400")
+                        .body(bytes)
+                        .unwrap();
+                }
+            } else if parts[0] == "full" {
+                if let Ok(conn) = db::init_db(&state.db_path) {
+                    if let Ok(Some(full_path)) = db::get_photo_full_path(&conn, id) {
+                        if let Ok(bytes) = fs::read(&full_path) {
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, mime_for_path(&full_path))
+                                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                                .header(header::CACHE_CONTROL, "no-cache")
+                                .body(bytes)
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Response::builder().status(StatusCode::NOT_FOUND).body(Vec::new()).unwrap()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1072,6 +1193,7 @@ pub fn run() {
                 db_path,
                 thumbs_dir,
                 scanning: Arc::new(AtomicBool::new(false)),
+                thumb_repair: Arc::default(),
             });
             if let Some(win) = app.get_webview_window("main") {
                 window_state::restore(&win, &default_dir.join("window-state.json"));
@@ -1091,46 +1213,11 @@ pub fn run() {
                 }
             }
         })
-        .register_uri_scheme_protocol("photo", |ctx, request| {
-            let state = ctx.app_handle().state::<AppState>();
-            let path = request.uri().path();
-            let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-
-            if parts.len() == 2 {
-                if let Ok(id) = parts[1].parse::<i64>() {
-                    if parts[0] == "thumb" {
-                        let thumb_path = state.thumbs_dir.join(format!("{}.jpg", id));
-                        if let Ok(bytes) = fs::read(&thumb_path) {
-                            return Response::builder()
-                                .status(StatusCode::OK)
-                                .header(header::CONTENT_TYPE, "image/jpeg")
-                                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                                .header(header::CACHE_CONTROL, "max-age=86400")
-                                .body(bytes)
-                                .unwrap();
-                        }
-                    } else if parts[0] == "full" {
-                        if let Ok(conn) = db::init_db(&state.db_path) {
-                            if let Ok(Some(full_path)) = db::get_photo_full_path(&conn, id) {
-                                if let Ok(bytes) = fs::read(&full_path) {
-                                    return Response::builder()
-                                        .status(StatusCode::OK)
-                                        .header(header::CONTENT_TYPE, mime_for_path(&full_path))
-                                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                                        .header(header::CACHE_CONTROL, "no-cache")
-                                        .body(bytes)
-                                        .unwrap();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(Vec::new())
-                .unwrap()
+        .register_asynchronous_uri_scheme_protocol("photo", |ctx, request, responder| {
+            // Reading a photo from a slow share must never block the UI thread.
+            let app = ctx.app_handle().clone();
+            let path = request.uri().path().to_string();
+            std::thread::spawn(move || responder.respond(photo_response(&app.state::<AppState>(), &path)));
         })
         .invoke_handler(tauri::generate_handler![
             pick_and_scan_folder,
@@ -1150,6 +1237,7 @@ pub fn run() {
             set_photos_hidden,
             set_folder_hidden,
             list_hidden_folders,
+            ensure_thumbs,
             set_photo_caption,
             add_photo_tag,
             remove_photo_tag,
