@@ -653,6 +653,23 @@ html, body {
   pointer-events: none;
 }
 
+.lb-spinner-big {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 56px;
+  height: 56px;
+  margin: -28px 0 0 -28px;
+  z-index: 2;
+  border: 4px solid rgba(255, 255, 255, 0.22);
+  border-top-color: rgba(255, 255, 255, 0.75);
+  border-radius: 50%;
+  opacity: 0.7;
+  filter: drop-shadow(0 0 6px rgba(0, 0, 0, 0.6));
+  animation: spin 0.9s linear infinite;
+  pointer-events: none;
+}
+
 .lb-loading-dot {
   width: 13px;
   height: 13px;
@@ -1419,7 +1436,8 @@ html, body {
 /* Lightbox & Slideshow */
 .lightbox {
   position: fixed;
-  inset: 0;
+  /* Leave the title bar free: the window has no native frame, so it is the only way to move, maximize or close. */
+  inset: 44px 0 0 0;
   background: #0b0c0e;
   z-index: 100;
   display: flex;

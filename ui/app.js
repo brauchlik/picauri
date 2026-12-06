@@ -1520,6 +1520,7 @@
     state.lightboxIndex = -1;
     try {
       cancelLightboxLoad();
+      trimOriginals([]);
       stopSlideshowTimer();
       setPipetteMode(false);
       el("lb-drawer").classList.add("hidden");
@@ -1683,37 +1684,86 @@
   // never leaves a black page and closing or paging away cancels the load.
   let lbSpinTimer = null;
   let lbLoadSeq = 0;
-  let lbAbort = null;
   let lbObjectUrl = null;
 
   function setLightboxLoading(visible, text = "Loading...", failed = false) {
     el("lb-loading").classList.toggle("hidden", !visible);
     el("lb-loading").classList.toggle("is-failed", failed);
+    el("lb-spinner-big").classList.toggle("hidden", !visible || failed);
     el("lb-loading-text").textContent = text;
   }
 
   function cancelLightboxLoad() {
     lbLoadSeq++;
     clearTimeout(lbSpinTimer);
-    lbAbort?.abort();
-    lbAbort = null;
     setLightboxLoading(false);
+  }
+
+  // Originals fetched ahead of time (current + neighbours), keyed by URL so an edited photo is fetched again.
+  const lbCache = new Map();
+  let lbDirection = 1;
+
+  function fetchOriginal(photoId) {
+    const url = photoUrl("full", photoId);
+    const cached = lbCache.get(url);
+    if (cached) return cached.promise;
+    const entry = { done: false, controller: new AbortController() };
+    entry.promise = fetch(url, { signal: entry.controller.signal })
+      .then((r) => {
+        if (!r.ok) throw new Error("not available");
+        return r.blob();
+      })
+      .then((blob) => {
+        entry.done = true;
+        return blob;
+      })
+      .catch((err) => {
+        lbCache.delete(url);
+        throw err;
+      });
+    lbCache.set(url, entry);
+    return entry.promise;
+  }
+
+  // Aborts running fetches the viewer no longer needs and drops finished ones outside the keep set.
+  function trimOriginals(keepIds) {
+    const keep = new Set(keepIds.map((id) => photoUrl("full", id)));
+    for (const [url, entry] of lbCache) {
+      if (keep.has(url)) continue;
+      if (!entry.done) entry.controller.abort();
+      lbCache.delete(url);
+    }
+  }
+
+  function neighbourIds(index) {
+    const n = state.photos.length;
+    if (n < 2) return { next: null, prev: null };
+    return { next: state.photos[(index + 1) % n].id, prev: state.photos[(index - 1 + n) % n].id };
+  }
+
+  // Started once the current original is on screen so it never competes with it for a slow share.
+  function preloadNeighbour(index) {
+    const { next, prev } = neighbourIds(index);
+    const id = lbDirection >= 0 ? next : prev;
+    const p = state.photos.find((x) => x.id === id);
+    if (id == null || !p || rootOffline(p.root_id)) return;
+    fetchOriginal(id).catch(() => {});
   }
 
   function loadLightboxOriginal(photoId) {
     cancelLightboxLoad();
     const seq = lbLoadSeq;
+    const index = state.lightboxIndex;
+    const { next, prev } = neighbourIds(index);
+    trimOriginals([photoId, next, prev].filter((id) => id != null));
     const lbImg = el("lb-img");
-    lbImg.src = photoUrl("thumb", photoId);
-    lbImg.classList.add("is-placeholder");
-    lbSpinTimer = setTimeout(() => setLightboxLoading(true, "Loading original..."), 150);
-    const controller = new AbortController();
-    lbAbort = controller;
-    fetch(photoUrl("full", photoId), { signal: controller.signal })
-      .then((r) => {
-        if (!r.ok) throw new Error("not available");
-        return r.blob();
-      })
+    // A preloaded original is swapped in directly: no thumbnail flash, no spinner.
+    if (!lbCache.get(photoUrl("full", photoId))?.done) {
+      lbImg.src = photoUrl("thumb", photoId);
+      lbImg.classList.add("is-placeholder");
+      lbSpinTimer = setTimeout(() => setLightboxLoading(true, "Loading original..."), 150);
+    }
+    fetchOriginal(photoId)
       .then((blob) => {
         if (seq !== lbLoadSeq) return;
         const url = URL.createObjectURL(blob);
@@ -1723,11 +1773,13 @@
         lbImg.classList.remove("is-placeholder");
         clearTimeout(lbSpinTimer);
         setLightboxLoading(false);
+        preloadNeighbour(index);
       })
       .catch(() => {
         if (seq !== lbLoadSeq) return;
         clearTimeout(lbSpinTimer);
         setLightboxLoading(true, "Original could not be loaded - showing thumbnail", true);
+        preloadNeighbour(index);
       });
   }
 
@@ -1779,6 +1831,7 @@
   function stepLightbox(delta) {
     if (state.photos.length === 0) return;
     setPipetteMode(false);
+    lbDirection = delta >= 0 ? 1 : -1;
     state.lightboxIndex = (state.lightboxIndex + delta + state.photos.length) % state.photos.length;
     renderLightboxPhoto();
   }

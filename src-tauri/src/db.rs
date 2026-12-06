@@ -350,6 +350,23 @@ pub fn get_folder_mtimes(conn: &Connection, root_id: i64) -> Result<HashMap<Stri
     rows.collect()
 }
 
+/// Folders of this root that hold indexed photos, together with all their parent folders.
+pub fn get_indexed_folders(conn: &Connection, root_id: i64) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT DISTINCT folder_rel FROM photos WHERE root_id = ?1")?;
+    let folders: Vec<String> = stmt.query_map(params![root_id], |r| r.get(0))?.collect::<Result<_>>()?;
+    let mut all = HashSet::new();
+    for folder in folders {
+        let mut path = folder.as_str();
+        while all.insert(path.to_string()) {
+            match path.rsplit_once('/') {
+                Some((parent, _)) => path = parent,
+                None => break,
+            }
+        }
+    }
+    Ok(all)
+}
+
 pub fn save_folder_mtimes(conn: &mut Connection, root_id: i64, mtimes: &HashMap<String, i64>) -> Result<()> {
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM folder_state WHERE root_id = ?1", params![root_id])?;
@@ -1406,6 +1423,26 @@ mod tests {
         let s = get_app_settings(&migrated).unwrap();
         assert_eq!(s.import_pattern, "{yyyy}/{yyyy}-{MM}");
         drop(migrated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexed_folders_include_the_parents_of_folders_with_photos() {
+        let dir = std::env::temp_dir().join("picauri_indexed_folders_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = init_db(&dir.join("test.db")).unwrap();
+        let root_id = add_or_get_root(&conn, r"C:\Fotos").unwrap();
+        conn.execute(
+            "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month)
+             VALUES (?1, 'p', '2025/2025-10 Elba', 'x.jpg', 1, 1, '2025-10-01 00:00:00', 2025, 10)",
+            params![root_id],
+        )
+        .unwrap();
+        let mut folders: Vec<String> = get_indexed_folders(&conn, root_id).unwrap().into_iter().collect();
+        folders.sort();
+        assert_eq!(folders, vec!["2025", "2025/2025-10 Elba"]);
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

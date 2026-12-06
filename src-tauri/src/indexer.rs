@@ -649,19 +649,36 @@ fn dir_mtime_secs(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-/// Splits subfolders into (changed or unknown, unchanged since the last scan), each newest name first.
-/// A folder whose mtime moved had files added, removed or renamed, so it is the likeliest to hold new photos.
-fn split_subdirs(
-    mut subdirs: Vec<DirEntryItem>,
-    known: &HashMap<String, i64>,
-) -> (Vec<DirEntryItem>, Vec<DirEntryItem>) {
+struct WalkHints<'a> {
+    known_dirs: &'a HashMap<String, i64>,
+    hidden_rules: &'a [String],
+    /// Folders (and their parents) that already have photos in the index.
+    indexed_folders: &'a HashSet<String>,
+}
+
+type SubdirTiers = (Vec<DirEntryItem>, Vec<DirEntryItem>, Vec<DirEntryItem>);
+
+/// Splits subfolders into (never imported, changed since the last scan, unchanged), each newest name first.
+/// A folder with no indexed photos is listed before anything that only needs an update; a folder whose mtime
+/// moved had files added, removed or renamed, so it is the likeliest of the rest to hold new photos.
+fn split_subdirs(mut subdirs: Vec<DirEntryItem>, hints: &WalkHints, root: &Path, root_name: &str) -> SubdirTiers {
     subdirs.sort_by(|a, b| b.0.cmp(&a.0));
-    subdirs
-        .into_iter()
-        .partition(|(path, mtime)| known.get(path.to_string_lossy().as_ref()) != Some(mtime))
+    let (mut new, mut changed, mut unchanged) = (Vec::new(), Vec::new(), Vec::new());
+    for item in subdirs {
+        let known = hints.known_dirs.get(item.0.to_string_lossy().as_ref());
+        if known == Some(&item.1) {
+            unchanged.push(item);
+        } else if known.is_none() && !hints.indexed_folders.contains(&compute_folder_rel(&item.0, root, root_name)) {
+            new.push(item);
+        } else {
+            changed.push(item);
+        }
+    }
+    (new, changed, unchanged)
 }
 
 struct WalkQueue {
+    new: VecDeque<DirEntryItem>,
     hot: VecDeque<DirEntryItem>,
     cold: VecDeque<DirEntryItem>,
     in_flight: usize,
@@ -693,8 +710,7 @@ fn walk_root(
     root_name: &str,
     existing: &HashMap<String, (i64, i64, i64)>,
     existing_thumbs: &HashSet<i64>,
-    known_dirs: &HashMap<String, i64>,
-    hidden_rules: &[String],
+    hints: &WalkHints,
     workers: usize,
     tx: &mpsc::SyncSender<Vec<DiscoveredFile>>,
     stats: &WalkStats,
@@ -702,7 +718,8 @@ fn walk_root(
     let root_mtime = fs::metadata(root).map(|m| dir_mtime_secs(&m)).unwrap_or(0);
     let shared = WalkShared {
         queue: Mutex::new(WalkQueue {
-            hot: VecDeque::from([(root.to_path_buf(), root_mtime)]),
+            new: VecDeque::from([(root.to_path_buf(), root_mtime)]),
+            hot: VecDeque::new(),
             cold: VecDeque::new(),
             in_flight: 0,
         }),
@@ -718,7 +735,7 @@ fn walk_root(
                 let tx = tx.clone();
                 let (shared, found) = (&shared, &found);
                 scope.spawn(move || {
-                    walk_worker(root, root_path, root_name, existing, existing_thumbs, known_dirs, hidden_rules, &tx, stats, shared, found)
+                    walk_worker(root, root_path, root_name, existing, existing_thumbs, hints, &tx, stats, shared, found)
                 })
             })
             .collect();
@@ -753,7 +770,7 @@ fn next_dir(shared: &WalkShared) -> Option<DirEntryItem> {
         if shared.abort.load(Ordering::Relaxed) {
             return None;
         }
-        if let Some(item) = q.hot.pop_front().or_else(|| q.cold.pop_front()) {
+        if let Some(item) = q.new.pop_front().or_else(|| q.hot.pop_front()).or_else(|| q.cold.pop_front()) {
             q.in_flight += 1;
             return Some(item);
         }
@@ -772,8 +789,7 @@ fn walk_worker(
     root_name: &str,
     existing: &HashMap<String, (i64, i64, i64)>,
     existing_thumbs: &HashSet<i64>,
-    known_dirs: &HashMap<String, i64>,
-    hidden_rules: &[String],
+    hints: &WalkHints,
     tx: &mpsc::SyncSender<Vec<DiscoveredFile>>,
     stats: &WalkStats,
     shared: &WalkShared,
@@ -797,12 +813,15 @@ fn walk_worker(
 
     while let Some((dir, dir_mtime)) = next_dir(shared) {
         let step = walk_dir(
-            &dir, dir_mtime, root, root_name, existing, existing_thumbs, known_dirs, hidden_rules, stats, found,
+            &dir, dir_mtime, root, root_name, existing, existing_thumbs, hints, stats, found,
             &mut out, &mut pending, &mut last_flush, &flush,
         );
         match step {
-            Ok(Some((hot, cold))) => {
+            Ok(Some((new, hot, cold))) => {
                 if let Ok(mut q) = shared.queue.lock() {
+                    for sub in new.into_iter().rev() {
+                        q.new.push_front(sub);
+                    }
                     for sub in hot.into_iter().rev() {
                         q.hot.push_front(sub);
                     }
@@ -851,15 +870,14 @@ fn walk_dir(
     root_name: &str,
     existing: &HashMap<String, (i64, i64, i64)>,
     existing_thumbs: &HashSet<i64>,
-    known_dirs: &HashMap<String, i64>,
-    hidden_rules: &[String],
+    hints: &WalkHints,
     stats: &WalkStats,
     found: &AtomicUsize,
     out: &mut WorkerResult,
     pending: &mut Vec<DiscoveredFile>,
     last_flush: &mut Instant,
     flush: &FlushFn,
-) -> Result<Option<(Vec<DirEntryItem>, Vec<DirEntryItem>)>, String> {
+) -> Result<Option<SubdirTiers>, String> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(None);
     };
@@ -889,7 +907,7 @@ fn walk_dir(
             if should_skip_dir(&entry.file_name()) {
                 continue;
             }
-            if !hidden_rules.is_empty() && db::in_hidden_folder(hidden_rules, &compute_folder_rel(&path, root, root_name)) {
+            if !hints.hidden_rules.is_empty() && db::in_hidden_folder(hints.hidden_rules, &compute_folder_rel(&path, root, root_name)) {
                 out.failed_dirs.push(path);
                 continue;
             }
@@ -928,7 +946,7 @@ fn walk_dir(
         }
     }
 
-    Ok(Some(split_subdirs(subdirs, known_dirs)))
+    Ok(Some(split_subdirs(subdirs, hints, root, root_name)))
 }
 
 pub fn scan_root_with_progress(
@@ -977,8 +995,9 @@ pub fn scan_root_with_progress(
     let walk_workers = if remote { REMOTE_WALK_WORKERS } else { 1 };
     let known_dirs = db::get_folder_mtimes(&conn, root_id).unwrap_or_default();
     let hidden_rules = db::get_hidden_folders(&conn).unwrap_or_default();
-    let hidden_ref = hidden_rules.as_slice();
-    let known_ref = &known_dirs;
+    let indexed_folders = db::get_indexed_folders(&conn, root_id).unwrap_or_default();
+    let hints = WalkHints { known_dirs: &known_dirs, hidden_rules: &hidden_rules, indexed_folders: &indexed_folders };
+    let hints_ref = &hints;
     let existing_ref = &existing;
     let thumbs_ref = &existing_thumbs;
     let stats_ref = &stats;
@@ -987,7 +1006,7 @@ pub fn scan_root_with_progress(
     let walked = std::thread::scope(|scope| -> Result<WalkOutcome, String> {
         let (tx, rx) = mpsc::sync_channel::<Vec<DiscoveredFile>>(4);
         let walker = scope.spawn(move || {
-            let outcome = walk_root(root, root_path, root_name_ref, existing_ref, thumbs_ref, known_ref, hidden_ref, walk_workers, &tx, stats_ref);
+            let outcome = walk_root(root, root_path, root_name_ref, existing_ref, thumbs_ref, hints_ref, walk_workers, &tx, stats_ref);
             stats_ref.listing_done.store(true, Ordering::Relaxed);
             outcome
         });
@@ -1467,20 +1486,24 @@ mod tests {
     }
 
     #[test]
-    fn split_subdirs_lists_changed_and_unknown_folders_first_newest_name_first() {
-        let known: HashMap<String, i64> = [("r/2024".to_string(), 10), ("r/2025".to_string(), 20), ("r/2026".to_string(), 30)]
-            .into_iter()
-            .collect();
+    fn split_subdirs_lists_new_folders_first_then_changed_then_unchanged_newest_name_first() {
+        let known: HashMap<String, i64> =
+            [("r/2024".to_string(), 10), ("r/2025".to_string(), 20), ("r/2026".to_string(), 30)].into_iter().collect();
+        let indexed: HashSet<String> = ["2023".to_string(), "2024".to_string(), "2025".to_string(), "2026".to_string()].into_iter().collect();
+        let hints = WalkHints { known_dirs: &known, hidden_rules: &[], indexed_folders: &indexed };
         let subdirs = vec![
+            (PathBuf::from("r/2023"), 7),
             (PathBuf::from("r/2024"), 10),
             (PathBuf::from("r/2025"), 99),
             (PathBuf::from("r/2026"), 30),
             (PathBuf::from("r/2027"), 5),
+            (PathBuf::from("r/2028"), 5),
         ];
-        let (hot, cold) = split_subdirs(subdirs, &known);
+        let (new, changed, unchanged) = split_subdirs(subdirs, &hints, Path::new("r"), "r");
         let names = |v: Vec<DirEntryItem>| v.into_iter().map(|(p, _)| p.to_string_lossy().to_string()).collect::<Vec<_>>();
-        assert_eq!(names(hot), vec!["r/2027", "r/2025"]);
-        assert_eq!(names(cold), vec!["r/2026", "r/2024"]);
+        assert_eq!(names(new), vec!["r/2028", "r/2027"]);
+        assert_eq!(names(changed), vec!["r/2025", "r/2023"], "indexed but without a saved mtime counts as changed");
+        assert_eq!(names(unchanged), vec!["r/2026", "r/2024"]);
     }
 
     #[test]
