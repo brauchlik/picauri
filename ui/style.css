@@ -1067,6 +1067,15 @@ html, body {
   background: var(--surface-active);
 }
 
+.ctx-item:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.ctx-item:disabled:hover {
+  background: transparent;
+}
+
 .ctx-sep {
   height: 1px;
   background: var(--border);

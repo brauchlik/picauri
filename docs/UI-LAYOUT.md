@@ -103,6 +103,8 @@ Each collection type declares which options it offers (`CAPS` in `ui/app.js`); D
 - **Pipeline:** folder listing and import run concurrently. Found photos are handed to the importer at the latest every 1.5 s, so the first thumbnails appear while the listing is still running. `nn` in `Importing x / nn` grows as more new or changed photos are discovered. Remote roots are listed by 6 workers in parallel, local roots by one.
 - **Priority:** folders are listed in three tiers: never imported (no photos in the index, no saved state) first, then changed (folder mtime moved since the last complete scan) or imported without saved state, then unchanged; newest name first within a tier. Folder mtimes are stored after each complete scan (`folder_state`). Every folder is still listed; removal of missing photos only happens after the complete walk.
 - **Hide folder:** right-click a folder in the sidebar. The folder and its subfolders disappear from all views; the rule is remembered. Scans do not read hidden folders at all (existing photos stay in the index, nothing there is removed or added); *Unhide* triggers a rescan that picks up whatever changed meanwhile. Rules are listed and removed (*Unhide*) in *Settings → Hidden Folders*, which also opens the view of individually hidden photos (H key).
+- **Scan folder:** right-click a folder in the sidebar. Rescans that folder with its subfolders; only photos below it are added or removed, and the root's "scan incomplete" mark is left alone. While another scan runs the status bar says so.
+- **Embedded metadata (first import only):** a new photo takes its comment, keywords (as tags) and stars (4 or more = favorite) from the file. Comment order: EXIF `ImageDescription`, Explorer comment, Explorer title, `UserComment`, XMP description, IPTC caption, XMP title. Keywords come from Explorer keywords, XMP `dc:subject` and IPTC. A rescan never touches them again. Photos indexed earlier get the same once, when opened in the viewer (empty comment is filled, tags are only added, the star is only switched on).
 
 ## 10. Viewer
 
@@ -110,6 +112,8 @@ Each collection type declares which options it offers (`CAPS` in `ui/app.js`); D
 - It shows the thumbnail at once and loads the original in the background with a centered half-transparent spinner. A preloaded original is swapped in directly. Close, Esc and paging cancel running loads.
 - While the current original is shown, the next one (previous one when paging back) is preloaded; current, next and previous stay cached.
 - Thumbnails that fail to load in the gallery are rebuilt in the background (`ensure_thumbs`).
+- **Right-click menu:** Show in Explorer, Copy path, Copy image, Add to album, Hide/Unhide, Delete... (the gallery menu has Delete... too).
+- **Delete:** asks "Really delete?" in a native dialog, then moves the file to the Windows Recycle Bin. Network shares have no Recycle Bin, so the dialog says the delete is final there. The photo leaves the index, including tags and album links. Picauri keeps no trash of its own.
 
 ## 11. Open questions
 

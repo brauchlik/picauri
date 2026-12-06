@@ -1,5 +1,6 @@
 mod db;
 mod indexer;
+mod photo_meta;
 mod picasa;
 mod storage;
 mod window_state;
@@ -525,6 +526,23 @@ fn set_white_balance(
 fn set_photo_caption(state: State<AppState>, photo_id: i64, caption: String) -> Result<(), String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::set_photo_caption(&conn, photo_id, &caption).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn sync_photo_metadata(state: State<AppState>, photo_id: i64) -> Result<Option<db::SyncedMeta>, String> {
+    let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
+    if db::is_meta_synced(&conn, photo_id).map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let Some(loc) = db::get_photo_location(&conn, photo_id).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let Some(meta) = indexer::read_photo_meta(Path::new(&loc.full_path)) else {
+        return Ok(None);
+    };
+    db::apply_embedded_meta(&conn, photo_id, &meta.caption, &meta.keywords, meta.is_favorite())
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -1110,6 +1128,147 @@ async fn install_update(app: AppHandle, download_url: String) -> Result<(), Stri
 }
 
 #[tauri::command(async)]
+fn get_photo_path(state: State<AppState>, photo_id: i64) -> Result<String, String> {
+    let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
+    db::get_photo_full_path(&conn, photo_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Photo not found".to_string())
+}
+
+#[cfg(windows)]
+fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
+    };
+    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+    from.extend([0, 0]);
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as _,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 || op.fAnyOperationsAborted != 0 {
+        return Err(format!("Windows could not delete the file (code {code:#x})"));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn move_to_recycle_bin(_path: &Path) -> Result<(), String> {
+    Err("Deleting photos is only supported on Windows".into())
+}
+
+#[derive(serde::Serialize)]
+struct DeleteResult {
+    deleted: Vec<i64>,
+    failed: usize,
+    message: String,
+}
+
+/// Asks before anything happens. Network shares have no Recycle Bin, so the warning says when a delete is final.
+#[tauri::command(async)]
+fn delete_photos(app: AppHandle, state: State<AppState>, photo_ids: Vec<i64>) -> Result<DeleteResult, String> {
+    use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
+    let mut conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
+    let mut items = Vec::new();
+    for id in photo_ids {
+        if let Some(loc) = db::get_photo_location(&conn, id).map_err(|e| e.to_string())? {
+            items.push((id, loc));
+        }
+    }
+    let nothing = |message: &str| DeleteResult { deleted: Vec::new(), failed: 0, message: message.to_string() };
+    if items.is_empty() {
+        return Ok(nothing("Photo not found"));
+    }
+    for (_, loc) in items.iter().filter(|(_, l)| l.remote) {
+        if !storage::probe_online(&loc.root_path) {
+            return Err(format!("{} is offline - nothing deleted", loc.root_path));
+        }
+    }
+
+    let remote = items.iter().filter(|(_, l)| l.remote).count();
+    let what = match items.as_slice() {
+        [(_, loc)] => format!("\"{}\"", Path::new(&loc.full_path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
+        many => format!("{} photos", many.len()),
+    };
+    let text = if remote == 0 {
+        format!("Really delete {what}?
+
+It is moved to the Windows Recycle Bin.")
+    } else {
+        format!("Really delete {what}?
+
+Network folders have no Recycle Bin: {} on the network will be deleted for good.", if remote == 1 { "this photo" } else { "these photos" })
+    };
+    let confirmed = app
+        .dialog()
+        .message(text)
+        .title("Delete photo")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom("Delete".into(), "Cancel".into()))
+        .blocking_show();
+    if !confirmed {
+        return Ok(nothing(""));
+    }
+
+    let (mut gone, mut failed, mut last_error) = (Vec::new(), 0usize, String::new());
+    for (id, loc) in &items {
+        let path = Path::new(&loc.full_path);
+        match if path.exists() { move_to_recycle_bin(path) } else { Ok(()) } {
+            Ok(()) => gone.push(*id),
+            Err(e) => {
+                failed += 1;
+                last_error = e;
+            }
+        }
+    }
+    let deleted = db::delete_photos(&mut conn, &gone, &state.thumbs_dir).map_err(|e| e.to_string())?;
+    let message = if failed == 0 { String::new() } else { format!("{failed} could not be deleted: {last_error}") };
+    Ok(DeleteResult { deleted, failed, message })
+}
+
+/// Rescans one folder with its subfolders. Returns false while another scan is running.
+#[tauri::command(async)]
+fn scan_folder(app: AppHandle, state: State<AppState>, folder_rel: String) -> Result<bool, String> {
+    let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
+    let with_folder = db::roots_with_folder(&conn, &folder_rel).map_err(|e| e.to_string())?;
+    let mut targets: Vec<(i64, String, Option<PathBuf>)> = Vec::new();
+    for root in db::get_roots(&conn).map_err(|e| e.to_string())? {
+        let dir = folder_rel.split('/').fold(PathBuf::from(&root.path), |p, part| p.join(part));
+        let root_name = Path::new(&root.path).file_name().map(|n| n.to_string_lossy().to_string());
+        if with_folder.contains(&root.id) && dir.is_dir() {
+            targets.push((root.id, root.path, Some(dir)));
+        } else if root_name.as_deref() == Some(folder_rel.as_str()) {
+            targets.push((root.id, root.path, None));
+        }
+    }
+    if targets.is_empty() {
+        return Err(format!("Folder \"{folder_rel}\" was not found on disk"));
+    }
+    if state.scanning.swap(true, Ordering::SeqCst) {
+        return Ok(false);
+    }
+    let (db_path, thumbs_dir, scanning) = (state.db_path.clone(), state.thumbs_dir.clone(), state.scanning.clone());
+    std::thread::spawn(move || {
+        for (root_id, root_path, dir) in targets {
+            let _ = match dir {
+                Some(d) => indexer::scan_folder(&app, &db_path, &thumbs_dir, root_id, &root_path, &d),
+                None => indexer::scan_root(&app, &db_path, &thumbs_dir, root_id, &root_path),
+            };
+        }
+        scanning.store(false, Ordering::SeqCst);
+    });
+    Ok(true)
+}
+
+#[tauri::command(async)]
 fn reveal_in_explorer(state: State<AppState>, photo_id: i64) -> Result<(), String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     let Some(full_path) = db::get_photo_full_path(&conn, photo_id).map_err(|e| e.to_string())? else {
@@ -1239,6 +1398,10 @@ pub fn run() {
             list_hidden_folders,
             ensure_thumbs,
             set_photo_caption,
+            sync_photo_metadata,
+            get_photo_path,
+            delete_photos,
+            scan_folder,
             add_photo_tag,
             remove_photo_tag,
             set_white_balance,
@@ -1268,6 +1431,19 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(windows)]
+    #[test]
+    fn move_to_recycle_bin_takes_the_file_away() {
+        let dir = std::env::temp_dir().join("picauri_recycle_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("weg.jpg");
+        std::fs::write(&file, b"tiny").unwrap();
+        super::move_to_recycle_bin(&file).unwrap();
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::parse_semver;
 
     #[test]

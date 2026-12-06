@@ -828,6 +828,22 @@
   function openFolderCtxMenu(x, y, node) {
     const menu = el("ctx-menu");
     menu.innerHTML = "";
+    const scanBtn = document.createElement("button");
+    scanBtn.className = "ctx-item";
+    scanBtn.title = "Look for new, changed and removed photos in this folder and its subfolders";
+    scanBtn.innerHTML = "<span>Scan folder</span>";
+    scanBtn.onclick = async () => {
+      closeCtxMenu();
+      try {
+        const started = await invoke("scan_folder", { folderRel: node.fullPath });
+        el("status-text").textContent = started
+          ? `Scanning "${node.name}"...`
+          : "A scan is already running - try again when it is done";
+      } catch (err) {
+        el("status-text").textContent = String(err);
+      }
+    };
+    menu.appendChild(scanBtn);
     const btn = document.createElement("button");
     btn.className = "ctx-item";
     btn.title = "Hide this folder and its subfolders from all views; unhide later in Settings";
@@ -986,6 +1002,13 @@
       });
     }
     addItem("Show in Explorer", () => invoke("reveal_in_explorer", { photoId: clickedPhoto.id }));
+    addItem("Delete...", async () => {
+      const gone = await deletePhotoFiles(targetIds);
+      if (gone.length === 0) return;
+      state.selectedIds.clear();
+      await refreshSidebar();
+      await loadPhotos();
+    }, targetIds.length > 1 ? `${targetIds.length}` : "");
 
     placeCtxMenu(menu, x, y);
   }
@@ -1819,12 +1842,175 @@
     renderLightboxFav(p);
     renderLightboxTags(p);
     renderPhotoProperties(p);
+    if (!offline && !p.meta_synced) syncEmbeddedMeta(p);
 
     if (state.photos.length > 1 && !offline) {
       const next = state.photos[(state.lightboxIndex + 1) % state.photos.length];
       const preload = new Image();
       preload.crossOrigin = "anonymous";
       preload.src = photoUrl("full", next.id);
+    }
+  }
+
+  // Asks in a native dialog first; a photo on a network share is gone for good (no Recycle Bin there).
+  async function deletePhotoFiles(ids) {
+    try {
+      const r = await invoke("delete_photos", { photoIds: ids });
+      const count = r.deleted.length;
+      if (count > 0) {
+        const done = `Deleted ${count} ${count === 1 ? "photo" : "photos"}`;
+        el("status-text").textContent = r.message ? `${done} - ${r.message}` : done;
+      } else if (r.message) {
+        el("status-text").textContent = r.message;
+      }
+      return r.deleted;
+    } catch (err) {
+      el("status-text").textContent = String(err);
+      return [];
+    }
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const box = document.createElement("textarea");
+      box.value = text;
+      document.body.appendChild(box);
+      box.select();
+      document.execCommand("copy");
+      box.remove();
+    }
+  }
+
+  async function copyLightboxImage() {
+    const img = el("lb-img");
+    if (!img.naturalWidth || img.classList.contains("is-placeholder")) {
+      el("status-text").textContent = "The photo is still loading - try again in a moment";
+      return;
+    }
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      canvas.getContext("2d").drawImage(img, 0, 0);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      el("status-text").textContent = "Image copied";
+    } catch (err) {
+      el("status-text").textContent = `Could not copy the image: ${err}`;
+    }
+  }
+
+  async function dropCurrentFromViewer() {
+    const idx = state.lightboxIndex;
+    await refreshSidebar();
+    await loadPhotos({ quiet: true });
+    if (state.photos.length === 0) {
+      closeLightbox();
+      return;
+    }
+    state.lightboxIndex = Math.min(idx, state.photos.length - 1);
+    renderLightboxPhoto();
+  }
+
+  function openLightboxCtxMenu(x, y) {
+    const p = state.photos[state.lightboxIndex];
+    if (!p) return;
+    const offline = rootOffline(p.root_id);
+    const menu = el("ctx-menu");
+    menu.innerHTML = "";
+    const addItem = (label, handler, { disabled = false, right = "" } = {}) => {
+      const btn = document.createElement("button");
+      btn.className = "ctx-item";
+      btn.disabled = disabled;
+      btn.innerHTML = `<span>${label}</span>${right ? `<span class="count">${right}</span>` : ""}`;
+      btn.onclick = async () => {
+        closeCtxMenu();
+        await handler();
+      };
+      menu.appendChild(btn);
+    };
+    const addSep = () => {
+      const sep = document.createElement("div");
+      sep.className = "ctx-sep";
+      menu.appendChild(sep);
+    };
+
+    addItem("Show in Explorer", () => invoke("reveal_in_explorer", { photoId: p.id }), { disabled: offline });
+    addItem("Copy path", async () => {
+      await copyText(await invoke("get_photo_path", { photoId: p.id }));
+      el("status-text").textContent = "Path copied";
+    });
+    addItem("Copy image", copyLightboxImage, { disabled: offline });
+
+    if (state.albums.length > 0) {
+      addSep();
+      const label = document.createElement("div");
+      label.className = "ctx-label";
+      label.textContent = "Add to album";
+      menu.appendChild(label);
+      for (const a of state.albums) {
+        addItem(`+ ${a.name}`, () => addIdsToAlbum(a.id, [p.id]), { right: String(a.count) });
+      }
+    }
+
+    addSep();
+    const unhide = Boolean(state.filter.hidden_only);
+    addItem(unhide ? "Unhide" : "Hide (H)", async () => {
+      await invoke("set_photos_hidden", { photoIds: [p.id], hidden: !unhide });
+      await dropCurrentFromViewer();
+    });
+    addItem("Delete...", async () => {
+      const gone = await deletePhotoFiles([p.id]);
+      if (gone.length > 0) await dropCurrentFromViewer();
+    });
+    placeCtxMenu(menu, x, y);
+  }
+
+  el("lightbox").addEventListener("contextmenu", (e) => {
+    if (e.target.closest("input, textarea, #lb-drawer")) return;
+    e.preventDefault();
+    openLightboxCtxMenu(e.clientX, e.clientY);
+  });
+
+  const metaSyncing = new Set();
+  async function syncEmbeddedMeta(p) {
+    if (metaSyncing.has(p.id)) return;
+    metaSyncing.add(p.id);
+    try {
+      const r = await invoke("sync_photo_metadata", { photoId: p.id });
+      if (!r) return;
+      p.meta_synced = true;
+      p.tags = r.tags;
+      p.is_favorite = r.is_favorite;
+      if (!(p.caption || "").trim()) p.caption = r.caption;
+      const card = document.querySelector(`.photo-card[data-photo-id="${p.id}"]`);
+      if (card) {
+        const star = card.querySelector(".card-fav");
+        if (star) {
+          star.classList.toggle("is-fav", p.is_favorite);
+          star.textContent = p.is_favorite ? "★" : "☆";
+        }
+        const cap = (p.caption || "").trim();
+        card.title = `${p.filename}
+${p.taken_at}${cap ? `
+${cap}` : ""}${p.tags.length ? `
+Tags: ${p.tags.join(", ")}` : ""}`;
+      }
+      if (state.photos[state.lightboxIndex]?.id === p.id) {
+        const box = el("lb-caption");
+        if (!box.value.trim()) box.value = p.caption || "";
+        el("lb-details").textContent = formatLbSummary(p);
+        renderLightboxFav(p);
+        renderLightboxTags(p);
+        renderPhotoProperties(p);
+      }
+      if (r.tags.length || r.is_favorite) await refreshSidebar();
+    } catch {
+      // unreadable right now; the next time the photo is opened tries again
+    } finally {
+      metaSyncing.delete(p.id);
     }
   }
 

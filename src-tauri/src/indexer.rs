@@ -1,4 +1,5 @@
 use crate::db;
+use crate::photo_meta::{self, field_text as clean_exif_text, PhotoMeta};
 use crate::storage;
 use chrono::{DateTime, Datelike, Local};
 use exif::{In, Tag};
@@ -8,7 +9,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -50,6 +51,8 @@ struct ProcessedFile {
     height: i64,
     quick_hash: String,
     thumb_bytes: Option<Vec<u8>>,
+    keywords: Vec<String>,
+    favorite: bool,
 }
 
 struct ExifInfo {
@@ -58,7 +61,7 @@ struct ExifInfo {
     embedded_thumb: Option<Vec<u8>>,
     lat: Option<f64>,
     lon: Option<f64>,
-    caption: String,
+    meta: PhotoMeta,
 }
 
 pub fn should_skip_dir(name: &std::ffi::OsStr) -> bool {
@@ -84,36 +87,128 @@ pub fn is_supported_image(path: &Path) -> bool {
     )
 }
 
-pub fn compute_quick_hash(path: &Path, size: u64) -> String {
-    const CHUNK: usize = 65536;
-    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x100000001b3;
+const HASH_CHUNK: usize = 65536;
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
 
+fn fnv_feed(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(FNV_PRIME);
+    }
+}
+
+pub fn compute_quick_hash(path: &Path, size: u64) -> String {
     let Ok(mut file) = File::open(path) else {
         return String::new();
     };
     let mut hash = FNV_OFFSET;
-    let feed = |h: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= b as u64;
-            *h = h.wrapping_mul(FNV_PRIME);
-        }
-    };
-    feed(&mut hash, &size.to_le_bytes());
+    fnv_feed(&mut hash, &size.to_le_bytes());
 
-    let mut buf = vec![0u8; CHUNK];
+    let mut buf = vec![0u8; HASH_CHUNK];
     let n_head = file.read(&mut buf).unwrap_or(0);
-    feed(&mut hash, &buf[..n_head]);
+    fnv_feed(&mut hash, &buf[..n_head]);
 
-    if size > CHUNK as u64 {
-        let tail_start = size.saturating_sub(CHUNK as u64).max(n_head as u64);
+    if size > HASH_CHUNK as u64 {
+        let tail_start = size.saturating_sub(HASH_CHUNK as u64).max(n_head as u64);
         if tail_start < size && file.seek(SeekFrom::Start(tail_start)).is_ok() {
             let n_tail = file.read(&mut buf).unwrap_or(0);
-            feed(&mut hash, &buf[..n_tail]);
+            fnv_feed(&mut hash, &buf[..n_tail]);
         }
     }
 
     format!("{:016x}_{}", hash, size)
+}
+
+/// Over a network share every small read is a round trip, so a file is fetched in a few large reads:
+/// the head (EXIF, dimensions, hash start) and the last hash chunk. The rest is only read when a thumbnail has to be decoded.
+const PROBE_HEAD: usize = 256 * 1024;
+
+struct Probe {
+    file: File,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    size: u64,
+    complete: bool,
+}
+
+fn read_up_to(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = file.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+impl Probe {
+    /// `size` is the size seen while listing; it feeds the hash exactly like `compute_quick_hash`.
+    fn open(path: &Path, size: u64, with_tail: bool) -> std::io::Result<Self> {
+        Self::from_file(open_with_retry(path)?, size, with_tail)
+    }
+
+    fn from_file(mut file: File, size: u64, with_tail: bool) -> std::io::Result<Self> {
+        let mut head = vec![0u8; PROBE_HEAD];
+        let n = read_up_to(&mut file, &mut head)?;
+        head.truncate(n);
+        let complete = n < PROBE_HEAD || size <= n as u64;
+        let mut tail = Vec::new();
+        if with_tail && !complete {
+            let start = size - HASH_CHUNK as u64;
+            file.seek(SeekFrom::Start(start))?;
+            tail = vec![0u8; HASH_CHUNK];
+            let m = read_up_to(&mut file, &mut tail)?;
+            tail.truncate(m);
+        }
+        Ok(Probe { file, head, tail, size, complete })
+    }
+
+    fn quick_hash(&self) -> String {
+        let mut hash = FNV_OFFSET;
+        fnv_feed(&mut hash, &self.size.to_le_bytes());
+        let n_head = self.head.len().min(HASH_CHUNK);
+        fnv_feed(&mut hash, &self.head[..n_head]);
+        if self.size > HASH_CHUNK as u64 {
+            let tail_start = (self.size - HASH_CHUNK as u64).max(n_head as u64) as usize;
+            if self.complete {
+                if let Some(t) = self.head.get(tail_start..) {
+                    fnv_feed(&mut hash, &t[..t.len().min(HASH_CHUNK)]);
+                }
+            } else {
+                fnv_feed(&mut hash, &self.tail);
+            }
+        }
+        format!("{:016x}_{}", hash, self.size)
+    }
+
+    fn dimensions(&self, path: &Path) -> (u32, u32) {
+        let from_head = image::ImageReader::new(std::io::Cursor::new(&self.head[..]))
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.into_dimensions().ok());
+        match from_head {
+            Some(d) => d,
+            None if self.complete => (0, 0),
+            None => image::image_dimensions(path).unwrap_or((0, 0)),
+        }
+    }
+
+    fn read_all(&mut self) -> Option<Vec<u8>> {
+        if self.complete {
+            return Some(std::mem::take(&mut self.head));
+        }
+        let rest = (self.size as usize).saturating_sub(self.head.len()).max(1);
+        self.file.seek(SeekFrom::Start(self.head.len() as u64)).ok()?;
+        let mut all = std::mem::take(&mut self.head);
+        let start = all.len();
+        all.resize(start + rest, 0);
+        let n = read_up_to(&mut self.file, &mut all[start..]).ok()?;
+        all.truncate(start + n);
+        Some(all)
+    }
 }
 
 fn parse_gps_coord(field: Option<&exif::Field>, ref_field: Option<&exif::Field>, neg_char: char) -> Option<f64> {
@@ -143,27 +238,27 @@ fn parse_gps_coord(field: Option<&exif::Field>, ref_field: Option<&exif::Field>,
     Some(val)
 }
 
+fn empty_exif_info() -> ExifInfo {
+    ExifInfo {
+        date: None,
+        orientation: 1,
+        embedded_thumb: None,
+        lat: None,
+        lon: None,
+        meta: PhotoMeta::default(),
+    }
+}
+
 fn read_exif_info(path: &Path) -> ExifInfo {
     let Ok(file) = File::open(path) else {
-        return ExifInfo {
-            date: None,
-            orientation: 1,
-            embedded_thumb: None,
-            lat: None,
-            lon: None,
-            caption: String::new(),
-        };
+        return empty_exif_info();
     };
-    let mut reader = BufReader::new(file);
-    let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) else {
-        return ExifInfo {
-            date: None,
-            orientation: 1,
-            embedded_thumb: None,
-            lat: None,
-            lon: None,
-            caption: String::new(),
-        };
+    parse_exif_info(&mut BufReader::new(file))
+}
+
+fn parse_exif_info<R: BufRead + Seek>(reader: &mut R) -> ExifInfo {
+    let Ok(exif_data) = exif::Reader::new().read_from_container(reader) else {
+        return empty_exif_info();
     };
 
     let orientation = exif_data
@@ -209,11 +304,6 @@ fn read_exif_info(path: &Path) -> ExifInfo {
         _ => (None, None),
     };
 
-    let caption = exif_data
-        .get_field(Tag::ImageDescription, In::PRIMARY)
-        .map(clean_exif_text)
-        .unwrap_or_default();
-
     let embedded_thumb = (|| -> Option<Vec<u8>> {
         let off = exif_data
             .get_field(Tag::JPEGInterchangeFormat, In::THUMBNAIL)?
@@ -239,7 +329,7 @@ fn read_exif_info(path: &Path) -> ExifInfo {
         embedded_thumb,
         lat,
         lon,
-        caption,
+        meta: photo_meta::from_exif(&exif_data),
     }
 }
 
@@ -255,37 +345,6 @@ pub struct ExifDetails {
     pub focal_length_35mm: Option<String>,
     pub flash: Option<String>,
     pub orientation: Option<u32>,
-}
-
-fn clean_exif_text(field: &exif::Field) -> String {
-    let raw = match &field.value {
-        exif::Value::Ascii(chunks) => chunks
-            .iter()
-            .filter_map(|c| {
-                let s = String::from_utf8_lossy(c)
-                    .trim_matches(|ch: char| ch == '\0' || ch == '"' || ch == ',' || ch.is_whitespace())
-                    .to_string();
-                if s.is_empty() { None } else { Some(s) }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        _ => field
-            .display_value()
-            .to_string()
-            .trim_matches(|ch: char| ch == '\0' || ch == '"' || ch == ',' || ch.is_whitespace())
-            .to_string(),
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().all(|c| c == '"' || c == ',' || c.is_whitespace())
-        || trimmed.eq_ignore_ascii_case("OLYMPUS DIGITAL CAMERA")
-        || trimmed.eq_ignore_ascii_case("SONY DSC")
-        || trimmed.eq_ignore_ascii_case("DIGITAL CAMERA")
-    {
-        String::new()
-    } else {
-        trimmed.to_string()
-    }
 }
 
 pub fn read_exif_details(path: &Path) -> ExifDetails {
@@ -349,10 +408,14 @@ fn encode_jpeg(img: &image::DynamicImage) -> Option<Vec<u8>> {
     Some(buf.into_inner())
 }
 
-fn build_thumbnail_bytes(
-    path: &Path,
+fn build_thumbnail_bytes(path: &Path, orientation: u32, embedded_thumb: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    thumbnail_with(orientation, embedded_thumb, || image::open(path).ok())
+}
+
+fn thumbnail_with(
     orientation: u32,
     embedded_thumb: Option<Vec<u8>>,
+    decode_full: impl FnOnce() -> Option<image::DynamicImage>,
 ) -> Option<Vec<u8>> {
     // Fast path: reuse camera's embedded EXIF JPEG thumbnail when present.
     if let Some(raw) = embedded_thumb {
@@ -368,7 +431,7 @@ fn build_thumbnail_bytes(
     }
 
     // Fallback: decode full image, resize BEFORE rotating so we don't rotate megapixels.
-    let img = image::open(path).ok()?;
+    let img = decode_full()?;
     let (w, h) = img.dimensions();
     let small = if w > 360 || h > 360 {
         img.resize(360, 360, FilterType::Triangle)
@@ -377,6 +440,41 @@ fn build_thumbnail_bytes(
     };
     let oriented = apply_orientation(small, orientation);
     encode_jpeg(&oriented)
+}
+
+struct Analyzed {
+    info: ExifInfo,
+    width: i64,
+    height: i64,
+    quick_hash: String,
+    thumb_bytes: Option<Vec<u8>>,
+}
+
+/// One open and two large reads per photo; a third only when the thumbnail has to be decoded from the full file.
+fn analyze_file(path: &Path, size: u64, with_hash: bool) -> Option<Analyzed> {
+    let mut probe = Probe::open(path, size, with_hash).ok()?;
+    let mut info = parse_exif_info(&mut std::io::Cursor::new(&probe.head[..]));
+    info.meta = std::mem::take(&mut info.meta).or(photo_meta::from_embedded(&probe.head));
+    let (raw_w, raw_h) = probe.dimensions(path);
+    let (width, height) = if (5..=8).contains(&info.orientation) {
+        (raw_h as i64, raw_w as i64)
+    } else {
+        (raw_w as i64, raw_h as i64)
+    };
+    let quick_hash = if with_hash { probe.quick_hash() } else { String::new() };
+    let thumb_bytes = thumbnail_with(info.orientation, info.embedded_thumb.clone(), || {
+        let bytes = probe.read_all()?;
+        image::load_from_memory(&bytes).ok()
+    });
+    Some(Analyzed { info, width, height, quick_hash, thumb_bytes })
+}
+
+/// Comment, keywords and rating of one file; None while the file cannot be read (offline share), so the caller can try again later.
+pub fn read_photo_meta(path: &Path) -> Option<PhotoMeta> {
+    let file = File::open(path).ok()?;
+    let probe = Probe::from_file(file, u64::MAX, false).ok()?;
+    let info = parse_exif_info(&mut std::io::Cursor::new(&probe.head[..]));
+    Some(info.meta.or(photo_meta::from_embedded(&probe.head)))
 }
 
 pub fn rebuild_thumb_for_path(path: &Path, thumb_path: &Path) -> bool {
@@ -390,20 +488,16 @@ pub fn rebuild_thumb_for_path(path: &Path, thumb_path: &Path) -> bool {
 /// Builds a missing thumbnail for an already indexed photo. Returns the (oriented) pixel size on success.
 /// Written via a temp file so the gallery never reads a half-written thumbnail while a scan writes the same id.
 pub fn repair_thumb(path: &Path, thumb_path: &Path) -> Option<(i64, i64)> {
-    let info = read_exif_info(path);
-    let (raw_w, raw_h) = image::image_dimensions(path).unwrap_or((0, 0));
-    let bytes = build_thumbnail_bytes(path, info.orientation, info.embedded_thumb)?;
+    let size = fs::metadata(path).ok()?.len();
+    let analyzed = analyze_file(path, size, false)?;
+    let bytes = analyzed.thumb_bytes?;
     let tmp = thumb_path.with_extension("tmp");
     fs::write(&tmp, bytes).ok()?;
     if fs::rename(&tmp, thumb_path).is_err() {
         let _ = fs::remove_file(&tmp);
         return None;
     }
-    Some(if (5..=8).contains(&info.orientation) {
-        (raw_h as i64, raw_w as i64)
-    } else {
-        (raw_w as i64, raw_h as i64)
-    })
+    Some((analyzed.width, analyzed.height))
 }
 
 pub fn write_thumb_from_rgb(rgb: &image::RgbImage, thumb_path: &Path) -> bool {
@@ -465,14 +559,17 @@ fn compute_folder_rel(dir: &Path, root: &Path, root_name: &str) -> String {
 }
 
 /// A busy share sometimes refuses a file for a moment. Retrying beats indexing a photo without thumbnail.
-fn wait_until_readable(path: &Path) -> bool {
+fn open_with_retry(path: &Path) -> std::io::Result<File> {
+    let mut last = None;
     for attempt in 0..4u64 {
-        if File::open(path).is_ok() {
-            return true;
+        match File::open(path) {
+            Ok(f) => return Ok(f),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) => last = Some(e),
         }
         std::thread::sleep(Duration::from_millis(300 * (attempt + 1)));
     }
-    false
+    Err(last.unwrap_or_else(|| std::io::Error::other("unreadable")))
 }
 
 /// Returns how many files stayed unreadable; they are not indexed so the next scan picks them up again.
@@ -492,10 +589,9 @@ fn index_chunk_to_db(
         .par_iter()
         .filter_map(|f| {
             let p = PathBuf::from(&f.full_path);
-            if !wait_until_readable(&p) {
-                return None;
-            }
-            let info = read_exif_info(&p);
+            let Analyzed { info, width, height, quick_hash, thumb_bytes } =
+                analyze_file(&p, f.size.max(0) as u64, true)?;
+            let favorite = info.meta.is_favorite();
             let (taken_at, year, month) = if let Some((dt, y, m)) = info.date {
                 (dt, y, m)
             } else {
@@ -509,16 +605,6 @@ fn index_chunk_to_db(
                 )
             };
 
-            let (raw_w, raw_h) = image::image_dimensions(&p).unwrap_or((0, 0));
-            let (width, height) = if (5..=8).contains(&info.orientation) {
-                (raw_h as i64, raw_w as i64)
-            } else {
-                (raw_w as i64, raw_h as i64)
-            };
-
-            let quick_hash = compute_quick_hash(&p, f.size.max(0) as u64);
-            let thumb_bytes = build_thumbnail_bytes(&p, info.orientation, info.embedded_thumb);
-
             Some(ProcessedFile {
                 full_path: f.full_path.clone(),
                 folder_rel: f.folder_rel.clone(),
@@ -528,7 +614,9 @@ fn index_chunk_to_db(
                 taken_at,
                 year,
                 month,
-                caption: info.caption,
+                caption: info.meta.caption,
+                keywords: info.meta.keywords,
+                favorite,
                 lat: info.lat,
                 lon: info.lon,
                 width,
@@ -544,8 +632,8 @@ fn index_chunk_to_db(
     {
         let mut insert_stmt = tx
             .prepare_cached(
-                "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month, caption, lat, lon, width, height, quick_hash, is_hidden)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month, caption, lat, lon, width, height, quick_hash, is_hidden, meta_synced)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1)
                  ON CONFLICT(full_path) DO UPDATE SET
                     folder_rel = excluded.folder_rel,
                     filename = excluded.filename,
@@ -564,7 +652,12 @@ fn index_chunk_to_db(
             )
             .map_err(|e| e.to_string())?;
 
+        let mut known_stmt = tx
+            .prepare_cached("SELECT 1 FROM photos WHERE full_path = ?1")
+            .map_err(|e| e.to_string())?;
+
         for item in processed {
+            let is_new = !known_stmt.exists(rusqlite::params![item.full_path]).map_err(|e| e.to_string())?;
             let id: i64 = insert_stmt
                 .query_row(
                     rusqlite::params![
@@ -588,6 +681,10 @@ fn index_chunk_to_db(
                     |r| r.get(0),
                 )
                 .map_err(|e| e.to_string())?;
+
+            if is_new && (item.favorite || !item.keywords.is_empty()) {
+                db::apply_embedded_meta(&tx, id, "", &item.keywords, item.favorite).map_err(|e| e.to_string())?;
+            }
 
             if let Some(bytes) = item.thumb_bytes {
                 let thumb_path = thumbs_dir.join(format!("{}.jpg", id));
@@ -705,6 +802,7 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(1500);
 /// Lists the tree with `workers` threads (a network share is latency bound, so several folders are read at once)
 /// and hands new or changed photos to the importer in batches while it keeps listing.
 fn walk_root(
+    start: &Path,
     root: &Path,
     root_path: &str,
     root_name: &str,
@@ -715,10 +813,10 @@ fn walk_root(
     tx: &mpsc::SyncSender<Vec<DiscoveredFile>>,
     stats: &WalkStats,
 ) -> Result<WalkOutcome, String> {
-    let root_mtime = fs::metadata(root).map(|m| dir_mtime_secs(&m)).unwrap_or(0);
+    let root_mtime = fs::metadata(start).map(|m| dir_mtime_secs(&m)).unwrap_or(0);
     let shared = WalkShared {
         queue: Mutex::new(WalkQueue {
-            new: VecDeque::from([(root.to_path_buf(), root_mtime)]),
+            new: VecDeque::from([(start.to_path_buf(), root_mtime)]),
             hot: VecDeque::new(),
             cold: VecDeque::new(),
             in_flight: 0,
@@ -956,13 +1054,39 @@ pub fn scan_root_with_progress(
     root_path: &str,
     on_progress: &(dyn Fn(ScanProgress) + Sync + Send),
 ) -> Result<(), String> {
+    scan_with_progress(db_path, thumbs_dir, root_id, root_path, None, on_progress)
+}
+
+/// Rescans one folder (with its subfolders) of a root. Only photos below it are added or removed.
+pub fn scan_folder(
+    app: &AppHandle,
+    db_path: &Path,
+    thumbs_dir: &Path,
+    root_id: i64,
+    root_path: &str,
+    folder: &Path,
+) -> Result<(), String> {
+    scan_with_progress(db_path, thumbs_dir, root_id, root_path, Some(folder), &|p| {
+        let _ = app.emit("scan-progress", p);
+    })
+}
+
+fn scan_with_progress(
+    db_path: &Path,
+    thumbs_dir: &Path,
+    root_id: i64,
+    root_path: &str,
+    subtree: Option<&Path>,
+    on_progress: &(dyn Fn(ScanProgress) + Sync + Send),
+) -> Result<(), String> {
     let _ = fs::create_dir_all(thumbs_dir);
+    let scan_label = subtree.map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| root_path.to_string());
 
     on_progress(ScanProgress {
         phase: "discovering".into(),
         current: 0,
         total: 0,
-        message: format!("Scanning {}...", root_path),
+        message: format!("Scanning {}...", scan_label),
         ..Default::default()
     });
 
@@ -979,11 +1103,17 @@ pub fn scan_root_with_progress(
         });
         return Err(format!("Remote folder offline ({}): index left unchanged", root_path));
     }
-    let _ = db::set_root_incomplete(&conn, root_id, true);
-    let existing = db::get_existing_for_root(&conn, root_id).map_err(|e| e.to_string())?;
+    if subtree.is_none() {
+        let _ = db::set_root_incomplete(&conn, root_id, true);
+    }
+    let mut existing = db::get_existing_for_root(&conn, root_id).map_err(|e| e.to_string())?;
+    if let Some(sub) = subtree {
+        existing.retain(|path, _| Path::new(path).starts_with(sub));
+    }
     let existing_thumbs = load_existing_thumbs(thumbs_dir);
 
     let root = Path::new(root_path);
+    let start = subtree.unwrap_or(root);
     let root_name = root
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -1006,7 +1136,7 @@ pub fn scan_root_with_progress(
     let walked = std::thread::scope(|scope| -> Result<WalkOutcome, String> {
         let (tx, rx) = mpsc::sync_channel::<Vec<DiscoveredFile>>(4);
         let walker = scope.spawn(move || {
-            let outcome = walk_root(root, root_path, root_name_ref, existing_ref, thumbs_ref, hints_ref, walk_workers, &tx, stats_ref);
+            let outcome = walk_root(start, root, root_path, root_name_ref, existing_ref, thumbs_ref, hints_ref, walk_workers, &tx, stats_ref);
             stats_ref.listing_done.store(true, Ordering::Relaxed);
             outcome
         });
@@ -1036,7 +1166,9 @@ pub fn scan_root_with_progress(
     let WalkOutcome { seen_paths, failed_dirs, discovered_count, dir_mtimes } = walked;
 
     if remote_scan_looks_offline(remote, discovered_count, existing.len()) {
-        let _ = db::set_root_incomplete(&conn, root_id, false);
+        if subtree.is_none() {
+            let _ = db::set_root_incomplete(&conn, root_id, false);
+        }
         on_progress(ScanProgress {
             phase: "done".into(),
             current: processed_count,
@@ -1072,8 +1204,10 @@ pub fn scan_root_with_progress(
         tx.commit().map_err(|e| e.to_string())?;
     }
 
-    let _ = db::save_folder_mtimes(&mut conn, root_id, &dir_mtimes);
-    let _ = db::set_root_incomplete(&conn, root_id, false);
+    if subtree.is_none() {
+        let _ = db::save_folder_mtimes(&mut conn, root_id, &dir_mtimes);
+        let _ = db::set_root_incomplete(&conn, root_id, false);
+    }
     let elapsed = scan_start.elapsed().as_secs_f64();
     let msg = if processed_count == 0 && to_delete.is_empty() {
         format!("Up to date ({} photos in {:.2} s)", discovered_count, elapsed)
@@ -1534,6 +1668,262 @@ mod tests {
 
         db::remove_root(&conn, id, &thumbs_dir).unwrap();
         assert!(db::get_folder_mtimes(&conn, id).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn noisy_jpeg(path: &Path, w: u32, h: u32) {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            let v = (x.wrapping_mul(7919) ^ y.wrapping_mul(104729)) as u8;
+            image::Rgb([v, v.wrapping_add(50), v.wrapping_mul(3)])
+        });
+        img.save(path).unwrap();
+    }
+
+    #[test]
+    fn probe_matches_the_path_based_pipeline_for_small_and_large_files() {
+        let dir = std::env::temp_dir().join("picauri_probe_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (name, w, h) in [("tiny.jpg", 40, 20), ("mid.jpg", 700, 500), ("big.jpg", 1800, 1300)] {
+            let p = dir.join(name);
+            noisy_jpeg(&p, w, h);
+            let size = fs::metadata(&p).unwrap().len();
+            let analyzed = analyze_file(&p, size, true).unwrap();
+            assert_eq!(analyzed.quick_hash, compute_quick_hash(&p, size), "{name} hash");
+            assert_eq!(image::image_dimensions(&p).unwrap(), (analyzed.width as u32, analyzed.height as u32), "{name} dims");
+            assert!(analyzed.thumb_bytes.is_some(), "{name} thumb");
+        }
+        assert!(fs::metadata(dir.join("big.jpg")).unwrap().len() > PROBE_HEAD as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_hash_is_identical_around_the_chunk_boundaries() {
+        let dir = std::env::temp_dir().join("picauri_probe_hash_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sizes = [0usize, 1, HASH_CHUNK - 1, HASH_CHUNK, HASH_CHUNK + 1, 2 * HASH_CHUNK, PROBE_HEAD - 1, PROBE_HEAD, PROBE_HEAD + 1, PROBE_HEAD + 5000, 3 * PROBE_HEAD];
+        for n in sizes {
+            let p = dir.join(format!("f{n}.bin"));
+            let data: Vec<u8> = (0..n).map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect();
+            fs::write(&p, &data).unwrap();
+            let probe = Probe::open(&p, n as u64, true).unwrap();
+            assert_eq!(probe.quick_hash(), compute_quick_hash(&p, n as u64), "size {n}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyze_file_reports_unreadable_files_as_none() {
+        assert!(analyze_file(&std::env::temp_dir().join("picauri_no_such_photo.jpg"), 10, true).is_none());
+    }
+
+    /// Manual A/B on a real share: PICAURI_BENCH_DIR=\nas\photos cargo test --release bench_ -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_old_vs_new_pipeline_on_real_folder() {
+        let dir = std::env::var("PICAURI_BENCH_DIR").expect("PICAURI_BENCH_DIR");
+        let skip: usize = std::env::var("PICAURI_BENCH_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let n: usize = std::env::var("PICAURI_BENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
+        let mut files = Vec::new();
+        let mut stack = vec![PathBuf::from(dir)];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() && !should_skip_dir(&e.file_name()) {
+                    stack.push(p);
+                } else if is_supported_image(&p) {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        let files: Vec<PathBuf> = files.into_iter().skip(skip).take(n * 4).collect();
+        assert!(files.len() >= n * 4, "need {} photos, found {}", n * 4, files.len());
+        // Disjoint sets so Windows' SMB cache cannot favour the second run; split by index to get the same mix.
+        let set = |k: usize| -> Vec<&PathBuf> { files.iter().skip(k).step_by(4).collect() };
+        let (old_serial, new_serial, old_par, new_par) = (set(0), set(1), set(2), set(3));
+        let mbytes = |v: &[&PathBuf]| v.iter().map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum::<u64>() as f64 / 1048576.0;
+
+        let old = |p: &PathBuf| {
+            let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let info = read_exif_info(p);
+            let _ = image::image_dimensions(p);
+            let _ = compute_quick_hash(p, size);
+            build_thumbnail_bytes(p, info.orientation, info.embedded_thumb).is_some()
+        };
+        let new = |p: &PathBuf| {
+            let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            analyze_file(p, size, true).map(|a| a.thumb_bytes.is_some()).unwrap_or(false)
+        };
+        let run = |label: &str, v: &[&PathBuf], f: &(dyn Fn(&PathBuf) -> bool + Sync), parallel: bool| {
+            let t = Instant::now();
+            let ok = if parallel {
+                v.par_iter().filter(|p| f(p)).count()
+            } else {
+                v.iter().filter(|p| f(p)).count()
+            };
+            let secs = t.elapsed().as_secs_f64();
+            println!(
+                "{label:<22} {:>3} photos {:>6.1} MB  {:>7.1} s  {:>6.2} s/photo  {:>5.2} photos/s  ok={ok}",
+                v.len(), mbytes(v), secs, secs / v.len() as f64, v.len() as f64 / secs
+            );
+        };
+        run("old, one at a time", &old_serial, &old, false);
+        run("new, one at a time", &new_serial, &new, false);
+        run("old, 16 in parallel", &old_par, &old, true);
+        run("new, 16 in parallel", &new_par, &new, true);
+    }
+
+    fn jpeg_with_xmp(path: &Path, xmp: &str) {
+        let plain = image::RgbImage::from_pixel(32, 24, image::Rgb([90, 120, 150]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        plain.write_to(&mut bytes, image::ImageFormat::Jpeg).unwrap();
+        let jpeg = bytes.into_inner();
+        let payload = [b"http://ns.adobe.com/xap/1.0/\0".as_slice(), xmp.as_bytes()].concat();
+        let mut out = vec![0xff, 0xd8, 0xff, 0xe1];
+        out.extend(((payload.len() + 2) as u16).to_be_bytes());
+        out.extend(payload);
+        out.extend(&jpeg[2..]);
+        fs::write(path, out).unwrap();
+    }
+
+    const TEST_XMP: &str = r#"<x:xmpmeta><rdf:Description xmp:Rating="5"><dc:description><rdf:Alt><rdf:li xml:lang="x-default">Löwen am Wasserloch</rdf:li></rdf:Alt></dc:description><dc:subject><rdf:Bag><rdf:li>Safari</rdf:li><rdf:li>Löwen</rdf:li></rdf:Bag></dc:subject></rdf:Description></x:xmpmeta>"#;
+
+    #[test]
+    fn first_import_takes_caption_keywords_and_stars_but_a_rescan_leaves_user_edits_alone() {
+        let base = std::env::temp_dir().join("picauri_embedded_meta_test");
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("fotos");
+        fs::create_dir_all(&root).unwrap();
+        let photo = root.join("a.jpg");
+        jpeg_with_xmp(&photo, TEST_XMP);
+
+        let db_path = base.join("library.db");
+        let thumbs_dir = base.join("thumbs");
+        let root_str = root.to_string_lossy().to_string();
+        let conn = db::init_db(&db_path).unwrap();
+        let root_id = db::add_or_get_root(&conn, &root_str).unwrap();
+        scan_root_with_progress(&db_path, &thumbs_dir, root_id, &root_str, &|_| {}).unwrap();
+
+        let (id, caption, fav, synced): (i64, String, i64, i64) = conn
+            .query_row("SELECT id, caption, is_favorite, meta_synced FROM photos", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap();
+        assert_eq!((caption.as_str(), fav, synced), ("Löwen am Wasserloch", 1, 1));
+        assert_eq!(db::get_tags_for_photo(&conn, id).unwrap(), vec!["Löwen".to_string(), "Safari".to_string()]);
+
+        db::remove_photo_tag(&conn, id, "Safari").unwrap();
+        db::toggle_favorite(&conn, id).unwrap();
+        db::set_photo_caption(&conn, id, "Meine Beschreibung").unwrap();
+        let mtime_of = || conn.query_row("SELECT mtime FROM photos WHERE id = ?1", [id], |r| r.get::<_, i64>(0)).unwrap();
+        let first_mtime = mtime_of();
+        jpeg_with_xmp(&photo, &format!("{TEST_XMP} "));
+        fs::File::options().write(true).open(&photo).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(60)).unwrap();
+        scan_root_with_progress(&db_path, &thumbs_dir, root_id, &root_str, &|_| {}).unwrap();
+
+        assert_ne!(mtime_of(), first_mtime, "the changed file must have been re-read");
+        let (caption, fav): (String, i64) = conn.query_row("SELECT caption, is_favorite FROM photos WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((caption.as_str(), fav), ("Meine Beschreibung", 0));
+        assert_eq!(db::get_tags_for_photo(&conn, id).unwrap(), vec!["Löwen".to_string()]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn opening_an_older_photo_fills_only_what_is_missing_once() {
+        let base = std::env::temp_dir().join("picauri_open_meta_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let photo = base.join("old.jpg");
+        jpeg_with_xmp(&photo, TEST_XMP);
+        let conn = db::init_db(&base.join("library.db")).unwrap();
+        let root_id = db::add_or_get_root(&conn, &base.to_string_lossy()).unwrap();
+        conn.execute(
+            "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month, caption, is_hidden)
+             VALUES (?1, ?2, 'x', 'old.jpg', 0, 1, '2020-01-01 00:00:00', 2020, 1, 'schon da', 0)",
+            rusqlite::params![root_id, photo.to_string_lossy()],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        assert!(!db::is_meta_synced(&conn, id).unwrap());
+
+        let meta = read_photo_meta(&photo).unwrap();
+        let synced = db::apply_embedded_meta(&conn, id, &meta.caption, &meta.keywords, meta.is_favorite()).unwrap();
+        assert_eq!(synced.caption, "schon da");
+        assert_eq!(synced.tags, vec!["Löwen".to_string(), "Safari".to_string()]);
+        assert!(synced.is_favorite);
+        assert!(db::is_meta_synced(&conn, id).unwrap());
+        assert!(read_photo_meta(&base.join("gone.jpg")).is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Manual census on real photos: PICAURI_BENCH_DIR=<folder> cargo test census -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn census_of_embedded_meta_in_real_folder() {
+        let dir = std::env::var("PICAURI_BENCH_DIR").expect("PICAURI_BENCH_DIR");
+        let limit: usize = std::env::var("PICAURI_BENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+        let mut files = Vec::new();
+        let mut stack = vec![PathBuf::from(dir)];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() && !should_skip_dir(&e.file_name()) {
+                    stack.push(p);
+                } else if is_supported_image(&p) {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        let step = (files.len() / limit).max(1);
+        let sample: Vec<&PathBuf> = files.iter().step_by(step).take(limit).collect();
+        let metas: Vec<(&PathBuf, PhotoMeta)> = sample.par_iter().filter_map(|p| read_photo_meta(p).map(|m| (*p, m))).collect();
+        let n = metas.len();
+        let with = |f: &dyn Fn(&PhotoMeta) -> bool| metas.iter().filter(|(_, m)| f(m)).count();
+        println!("sampled {n} of {} photos", files.len());
+        println!("caption  : {}", with(&|m| !m.caption.is_empty()));
+        println!("keywords : {}", with(&|m| !m.keywords.is_empty()));
+        println!("rating   : {}  (favorite: {})", with(&|m| m.rating.is_some()), with(&|m| m.is_favorite()));
+        for (p, m) in metas.iter().filter(|(_, m)| !m.caption.is_empty() || !m.keywords.is_empty() || m.rating.is_some()).take(8) {
+            println!("  {} -> caption={:?} keywords={:?} rating={:?}", p.file_name().unwrap().to_string_lossy(), m.caption, m.keywords, m.rating);
+        }
+    }
+
+    #[test]
+    fn folder_scan_touches_only_its_own_subtree_and_leaves_the_root_flag_alone() {
+        let base = std::env::temp_dir().join("picauri_folder_scan_test");
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("fotos");
+        for d in ["a", "b"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([5, 6, 7]));
+        img.save(root.join("a/one.jpg")).unwrap();
+        img.save(root.join("b/two.jpg")).unwrap();
+
+        let db_path = base.join("library.db");
+        let thumbs_dir = base.join("thumbs");
+        let root_str = root.to_string_lossy().to_string();
+        let conn = db::init_db(&db_path).unwrap();
+        let id = db::add_or_get_root(&conn, &root_str).unwrap();
+        scan_root_with_progress(&db_path, &thumbs_dir, id, &root_str, &|_| {}).unwrap();
+        let names = || -> Vec<String> {
+            let mut stmt = conn.prepare("SELECT filename FROM photos ORDER BY filename").unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(names(), vec!["one.jpg", "two.jpg"]);
+
+        fs::remove_file(root.join("b/two.jpg")).unwrap();
+        img.save(root.join("a/three.jpg")).unwrap();
+        db::set_root_incomplete(&conn, id, true).unwrap();
+
+        scan_with_progress(&db_path, &thumbs_dir, id, &root_str, Some(&root.join("a")), &|_| {}).unwrap();
+        assert_eq!(names(), vec!["one.jpg", "three.jpg", "two.jpg"], "b was not scanned, so its vanished photo stays");
+        let incomplete: i64 = conn.query_row("SELECT scan_incomplete FROM roots WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(incomplete, 1, "a folder scan must not mark the whole root as complete");
+
+        scan_with_progress(&db_path, &thumbs_dir, id, &root_str, Some(&root.join("b")), &|_| {}).unwrap();
+        assert_eq!(names(), vec!["one.jpg", "three.jpg"]);
         let _ = fs::remove_dir_all(&base);
     }
 

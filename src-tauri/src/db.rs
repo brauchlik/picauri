@@ -93,6 +93,7 @@ pub struct PhotoItem {
     pub wb_g: f64,
     pub wb_b: f64,
     pub tags: Vec<String>,
+    pub meta_synced: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,6 +246,7 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
             ("wb_g", "ALTER TABLE photos ADD COLUMN wb_g REAL NOT NULL DEFAULT 1.0"),
             ("wb_b", "ALTER TABLE photos ADD COLUMN wb_b REAL NOT NULL DEFAULT 1.0"),
             ("quick_hash", "ALTER TABLE photos ADD COLUMN quick_hash TEXT NOT NULL DEFAULT ''"),
+            ("meta_synced", "ALTER TABLE photos ADD COLUMN meta_synced INTEGER NOT NULL DEFAULT 0"),
         ],
     )?;
     conn.execute(
@@ -689,7 +691,7 @@ pub fn get_photos(conn: &Connection, filter: &PhotoFilter) -> Result<Vec<PhotoIt
     let mut sql = String::from(
         "SELECT id, filename, folder_rel, taken_at, year, month, size,
                 is_favorite, is_hidden, has_original, caption, lat, lon, width, height,
-                wb_r, wb_g, wb_b, root_id
+                wb_r, wb_g, wb_b, root_id, meta_synced
          FROM photos WHERE 1=1",
     );
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -801,6 +803,7 @@ pub fn get_photos(conn: &Connection, filter: &PhotoFilter) -> Result<Vec<PhotoIt
             wb_g: r.get(16)?,
             wb_b: r.get(17)?,
             tags: Vec::new(),
+            meta_synced: r.get::<_, i64>(19)? != 0,
         })
     })?;
 
@@ -1146,6 +1149,67 @@ pub fn set_photo_size_if_unknown(conn: &Connection, id: i64, width: i64, height:
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+pub struct SyncedMeta {
+    pub caption: String,
+    pub tags: Vec<String>,
+    pub is_favorite: bool,
+}
+
+pub fn is_meta_synced(conn: &Connection, photo_id: i64) -> Result<bool> {
+    conn.query_row("SELECT meta_synced FROM photos WHERE id = ?1", params![photo_id], |r| r.get::<_, i64>(0))
+        .map(|v| v != 0)
+        .or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(true) } else { Err(e) })
+}
+
+/// Takes over what the file itself carries: only fills an empty caption, only adds tags and only turns the star on.
+/// Marks the photo so this happens once, at first import or when an older photo is first opened.
+pub fn apply_embedded_meta(conn: &Connection, photo_id: i64, caption: &str, keywords: &[String], favorite: bool) -> Result<SyncedMeta> {
+    if !caption.is_empty() {
+        conn.execute("UPDATE photos SET caption = ?2 WHERE id = ?1 AND caption = ''", params![photo_id, caption])?;
+    }
+    for k in keywords {
+        add_photo_tag(conn, photo_id, k)?;
+    }
+    if favorite {
+        conn.execute("UPDATE photos SET is_favorite = 1 WHERE id = ?1", params![photo_id])?;
+    }
+    conn.execute("UPDATE photos SET meta_synced = 1 WHERE id = ?1", params![photo_id])?;
+    let (caption, is_favorite) = conn.query_row(
+        "SELECT caption, is_favorite FROM photos WHERE id = ?1",
+        params![photo_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+    )?;
+    Ok(SyncedMeta { caption, tags: get_tags_for_photo(conn, photo_id)?, is_favorite })
+}
+
+/// Drops the photos from the index (tags, albums and favorites go with them) and returns the ids that existed.
+pub fn delete_photos(conn: &mut Connection, photo_ids: &[i64], thumbs_dir: &Path) -> Result<Vec<i64>> {
+    let tx = conn.transaction()?;
+    let mut deleted = Vec::new();
+    for id in photo_ids {
+        if tx.execute("DELETE FROM photos WHERE id = ?1", params![id])? > 0 {
+            deleted.push(*id);
+        }
+    }
+    tx.execute("DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM photo_tags)", [])?;
+    tx.commit()?;
+    for id in &deleted {
+        let _ = std::fs::remove_file(thumbs_dir.join(format!("{id}.jpg")));
+    }
+    Ok(deleted)
+}
+
+/// Roots that hold photos of this folder (`folder_rel` is relative to the root, so several roots can share a name).
+pub fn roots_with_folder(conn: &Connection, folder_rel: &str) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT root_id FROM photos
+         WHERE folder_rel = ?1 OR (length(folder_rel) > length(?1) AND substr(folder_rel, 1, length(?1) + 1) = ?1 || '/')",
+    )?;
+    let rows = stmt.query_map(params![folder_rel], |r| r.get(0))?;
+    rows.collect()
+}
+
 pub fn get_photo_full_path(conn: &Connection, id: i64) -> Result<Option<String>> {
     let mut stmt = conn.prepare("SELECT full_path FROM photos WHERE id = ?1")?;
     let mut rows = stmt.query(params![id])?;
@@ -1474,6 +1538,38 @@ mod tests {
         assert_eq!(get_sidebar_tree(&conn).unwrap().hidden, 0);
         assert!(get_hidden_folders(&conn).unwrap().is_empty());
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_photos_removes_rows_thumbnails_and_unused_tags() {
+        let dir = std::env::temp_dir().join("picauri_db_delete_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("thumbs")).unwrap();
+        let mut conn = init_db(&dir.join("library.db")).unwrap();
+        let root = add_or_get_root(&conn, "D:/Fotos").unwrap();
+        for (i, name) in ["a.jpg", "b.jpg"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month, is_hidden)
+                 VALUES (?1, ?2, '2020/01', ?3, 0, 1, '2020-01-01 00:00:00', 2020, 1, 0)",
+                params![root, format!("D:/Fotos/2020/01/{name}"), name],
+            )
+            .unwrap();
+            std::fs::write(dir.join("thumbs").join(format!("{}.jpg", i as i64 + 1)), b"x").unwrap();
+        }
+        add_photo_tag(&conn, 1, "Nur-a").unwrap();
+        add_photo_tag(&conn, 2, "Geteilt").unwrap();
+        add_photo_tag(&conn, 1, "Geteilt").unwrap();
+
+        assert_eq!(roots_with_folder(&conn, "2020").unwrap(), vec![root]);
+        assert!(roots_with_folder(&conn, "2021").unwrap().is_empty());
+
+        let deleted = delete_photos(&mut conn, &[1, 99], &dir.join("thumbs")).unwrap();
+        assert_eq!(deleted, vec![1]);
+        assert!(!dir.join("thumbs/1.jpg").exists());
+        assert!(dir.join("thumbs/2.jpg").exists());
+        let tags: Vec<String> = get_sidebar_tree(&conn).unwrap().tags.into_iter().map(|t| t.name).collect();
+        assert_eq!(tags, vec!["Geteilt".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
